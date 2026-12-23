@@ -1,0 +1,526 @@
+"""Pipeline nodes (interpret, confirm, generate, guard, execute) enforcing dual-caller HITL and bounded self-healing."""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+import re
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Any
+
+from langgraph.types import interrupt
+
+from core.ast_guard import check_code
+from core.config import LLMClient
+from core.contracts import (
+    MAX_RETRIES_SEMANTIC,
+    RETRY_CLASS,
+    ErrorTaxonomy,
+    IntentInterpretation,
+    RawOutcome,
+    RetryClass,
+    classify,
+    error_signature,
+)
+from core.engine import SandboxEngine
+from core.profiler import DatasetProfile, profile_parquet
+from src.state import AgentState
+
+InterpretFn = Callable[[AgentState, DatasetProfile], IntentInterpretation]
+GenerateFn = Callable[[AgentState], str | tuple[str, dict[str, int]]]
+
+_CODE_FENCE_RE = re.compile(r"^\s*```(?:python|py)?\s*\n(.*?)\n```\s*$", re.DOTALL | re.IGNORECASE)
+_SLASH_DATE_SHAPE_RE = re.compile(r"^99/99/9999$")
+_VAGUE_QUERY_TERMS = frozenset(
+    {"clean it", "analyze", "analyse", "fix it", "do the thing", "summarize data", "process this"}
+)
+
+
+def _utc_now() -> str:
+    return dt.datetime.now(dt.timezone.utc).isoformat()
+
+
+def _strip_code_fences(text: str) -> str:
+    match = _CODE_FENCE_RE.match(text)
+    if match:
+        return match.group(1).strip() + "\n"
+    return text.strip() + "\n"
+
+
+def _append_trace(state: AgentState, node: str, detail: str, **extra: Any) -> list[dict[str, Any]]:
+    trace = list(state.get("execution_trace") or [])
+    entry: dict[str, Any] = {
+        "node": node,
+        "timestamp": _utc_now(),
+        "detail": detail,
+        "retry_count": int(state.get("retry_count", 0)),
+    }
+    entry.update(extra)
+    trace.append(entry)
+    return trace
+
+
+def _merge_tokens(existing: dict[str, int] | None, delta: dict[str, int] | None) -> dict[str, int]:
+    base = dict(existing or {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0})
+    if not delta:
+        return base
+    prompt = base.get("prompt_tokens", 0) + int(delta.get("prompt_tokens", 0))
+    completion = base.get("completion_tokens", 0) + int(delta.get("completion_tokens", 0))
+    total = base.get("total_tokens", 0) + int(
+        delta.get("total_tokens", int(delta.get("prompt_tokens", 0)) + int(delta.get("completion_tokens", 0)))
+    )
+    return {"prompt_tokens": prompt, "completion_tokens": completion, "total_tokens": total}
+
+
+def _heuristic_interpret(state: AgentState, profile: DatasetProfile) -> IntentInterpretation:
+    """Deterministic host-grounded intent interpreter used when no LLM client is injected."""
+    query = state["query"].strip()
+    lower_q = query.lower()
+    caller_type = state.get("caller_type", "human")
+    human_response = state.get("human_response")
+
+    matched_cols = [
+        col.name for col in profile.columns if col.name.lower() in lower_q
+    ]
+    ambiguities: list[str] = []
+    questions: list[str] = []
+    date_hint: str | None = None
+
+    if not human_response:
+        for col in profile.columns:
+            has_slash_date = any(_SLASH_DATE_SHAPE_RE.match(sc.shape) for sc in col.shape_clusters)
+            if has_slash_date and ("date" in lower_q or col.name.lower() in lower_q):
+                if "dd/mm" not in lower_q and "mm/dd" not in lower_q and "dmy" not in lower_q and "mdy" not in lower_q:
+                    ambiguities.append(f"Column '{col.name}' has ambiguous slash dates (DD/MM vs MM/DD).")
+                    questions.append(f"Are dates in column '{col.name}' formatted as DD/MM/YYYY or MM/DD/YYYY?")
+                    date_hint = "unknown"
+
+        if lower_q in _VAGUE_QUERY_TERMS:
+            ambiguities.append("Query does not specify a concrete target metric, column, or transformation.")
+            questions.append("Which columns and transformation/metric should be computed?")
+
+    requires_clarification = bool(ambiguities)
+    summary = (
+        f"I will run the requested analysis ('{query}') on {profile.row_count} rows "
+        f"across {profile.column_count} columns"
+        + (f", focusing on {', '.join(matched_cols)}." if matched_cols else ".")
+    )
+    assumptions: list[str] = []
+    if human_response:
+        assumptions.append(f"Caller clarification: {human_response}")
+
+    return IntentInterpretation(
+        original_query=query,
+        objective=query,
+        target_columns=matched_cols,
+        assumptions=assumptions,
+        ambiguities=ambiguities,
+        date_format_hint=date_hint,  # type: ignore[arg-type]
+        requires_clarification=requires_clarification,
+        clarification_questions=questions,
+        in_my_own_words=summary,
+        caller_type=caller_type,
+        confidence=0.45 if requires_clarification else 0.9,
+    )
+
+
+def _llm_interpret(llm_client: LLMClient, state: AgentState, profile: DatasetProfile) -> IntentInterpretation:
+    system_prompt = (
+        "You are an analytics planner. Return ONLY a JSON object with keys: "
+        "objective (str), target_columns (list[str]), assumptions (list[str]), "
+        "ambiguities (list[str]), date_format_hint ('DMY'|'MDY'|'ISO'|'unknown'|null), "
+        "requires_clarification (bool), clarification_questions (list[str]), "
+        "in_my_own_words (str), confidence (float 0..1)."
+    )
+    profile_summary = json.dumps(profile.model_dump(), indent=2)[:4000]
+    user_prompt = (
+        f"Query: {state['query']}\n"
+        f"Human clarification (if any): {state.get('human_response') or 'None'}\n"
+        f"Dataset profile:\n{profile_summary}\n"
+    )
+    raw_text = llm_client.complete(
+        [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+        temperature=0.0,
+    )
+    cleaned = re.sub(r"^\s*```(?:json)?\s*|\s*```\s*$", "", raw_text.strip(), flags=re.IGNORECASE)
+    parsed = json.loads(cleaned)
+    return IntentInterpretation(
+        original_query=state["query"],
+        objective=str(parsed.get("objective", state["query"])),
+        target_columns=list(parsed.get("target_columns") or []),
+        assumptions=list(parsed.get("assumptions") or []),
+        ambiguities=list(parsed.get("ambiguities") or []),
+        date_format_hint=parsed.get("date_format_hint"),
+        requires_clarification=bool(parsed.get("requires_clarification", False)),
+        clarification_questions=list(parsed.get("clarification_questions") or []),
+        in_my_own_words=str(parsed.get("in_my_own_words", state["query"])),
+        caller_type=state.get("caller_type", "human"),
+        confidence=float(parsed.get("confidence", 0.8)),
+    )
+
+
+def _llm_generate(llm_client: LLMClient, state: AgentState) -> tuple[str, dict[str, int]]:
+    system_prompt = (
+        "Generate ONLY safe, standalone Python/Pandas code. "
+        "Allowed imports ONLY: pandas, numpy, scipy, math, statistics, matplotlib. "
+        "Do NOT import os, sys, subprocess, socket, pathlib, or call open/eval/exec/__import__. "
+        "An input DataFrame named `df` is preloaded. Assign your final output DataFrame to `result_df` "
+        "or write Parquet to `OUTPUT_PATH`. Output pure Python code only."
+    )
+    profile_json = json.dumps(state.get("dataset_profile") or {}, indent=2)[:4000]
+    intent_json = json.dumps(state.get("intent") or {}, indent=2)[:2000]
+    feedback = ""
+    if state.get("last_error_type"):
+        feedback = (
+            f"\nPREVIOUS ATTEMPT FAILED (retry {state.get('retry_count', 0)}/{state.get('max_retries', 3)}):\n"
+            f"Error type: {state.get('last_error_type')}\n"
+            f"Message: {state.get('last_error_message')}\n"
+            f"Traceback:\n{state.get('last_traceback') or state.get('last_error_message')}\n"
+            f"Previous code:\n{state.get('generated_code')}\n"
+            "Fix the exact error above and return corrected code.\n"
+        )
+    user_prompt = (
+        f"Query: {state['query']}\n"
+        f"Clarification: {state.get('human_response') or 'None'}\n"
+        f"Intent:\n{intent_json}\n"
+        f"Dataset profile:\n{profile_json}\n"
+        f"{feedback}"
+    )
+    response = llm_client.chat_completion(
+        [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+        temperature=0.0,
+    )
+    choices = response.get("choices") or []
+    content = (choices[0].get("message") or {}).get("content", "") if choices else ""
+    usage = response.get("usage") or {}
+    token_delta = {
+        "prompt_tokens": int(usage.get("prompt_tokens", 0)),
+        "completion_tokens": int(usage.get("completion_tokens", 0)),
+        "total_tokens": int(usage.get("total_tokens", 0)),
+    }
+    return _strip_code_fences(str(content)), token_delta
+
+
+@dataclass
+class PipelineDeps:
+    """Injected runtime dependencies for the 5-node LangGraph workflow."""
+
+    engine: SandboxEngine
+    llm_client: LLMClient | None = None
+    interpret_fn: InterpretFn | None = None
+    generate_fn: GenerateFn | None = None
+    max_retries: int = MAX_RETRIES_SEMANTIC
+
+
+def make_nodes(deps: PipelineDeps) -> dict[str, Callable[[AgentState], dict[str, Any]]]:
+    """Create the 5 pipeline node callables bound to `deps`."""
+
+    def interpret(state: AgentState) -> dict[str, Any]:
+        t0 = time.monotonic()
+        raw_profile = state.get("dataset_profile")
+        if raw_profile:
+            profile = DatasetProfile.model_validate(raw_profile)
+        else:
+            profile = profile_parquet(state["dataset_path"])
+
+        if deps.interpret_fn is not None:
+            intent = deps.interpret_fn(state, profile)
+        elif deps.llm_client is not None:
+            intent = _llm_interpret(deps.llm_client, state, profile)
+        else:
+            intent = _heuristic_interpret(state, profile)
+
+        elapsed = float(state.get("latency_seconds", 0.0)) + (time.monotonic() - t0)
+        return {
+            "dataset_profile": profile.model_dump(),
+            "intent": intent.model_dump(),
+            "latency_seconds": elapsed,
+            "execution_trace": _append_trace(
+                state,
+                "interpret",
+                f"requires_clarification={intent.requires_clarification}",
+            ),
+        }
+
+    def confirm(state: AgentState) -> dict[str, Any]:
+        t0 = time.monotonic()
+        intent = IntentInterpretation.model_validate(state["intent"])
+        caller_type = state.get("caller_type", "human")
+        elapsed_base = float(state.get("latency_seconds", 0.0))
+
+        # Clear query bypass or already confirmed by human
+        if not intent.requires_clarification or state.get("human_confirmed"):
+            return {
+                "clarification_required": None,
+                "latency_seconds": elapsed_base + (time.monotonic() - t0),
+                "execution_trace": _append_trace(
+                    state,
+                    "confirm",
+                    "bypass" if not intent.requires_clarification else "already_confirmed",
+                ),
+            }
+
+        # Dual-caller contract: LLM callers NEVER block on interactive input
+        if caller_type == "llm":
+            clar = intent.to_clarification_required()
+            assert clar is not None
+            return {
+                "clarification_required": clar.model_dump(),
+                "status": "needs_clarification",
+                "latency_seconds": elapsed_base + (time.monotonic() - t0),
+                "execution_trace": _append_trace(
+                    state,
+                    "confirm",
+                    "returned_clarification_required_non_blocking",
+                ),
+            }
+
+        # Human caller: pause via LangGraph interrupt() with "In My Own Words" Spec Card
+        profile_dict = state.get("dataset_profile") or {}
+        spec_card = {
+            "title": "In My Own Words",
+            "in_my_own_words": intent.in_my_own_words or intent.objective,
+            "objective": intent.objective,
+            "target_columns": intent.target_columns,
+            "assumptions": intent.assumptions,
+            "ambiguities": intent.ambiguities,
+            "questions": intent.clarification_questions,
+            "dataset_summary": {
+                "row_count": profile_dict.get("row_count"),
+                "column_count": profile_dict.get("column_count"),
+            },
+        }
+        human_answer = interrupt(spec_card)
+        answer_str = str(human_answer).strip() if human_answer is not None else ""
+        updated_intent = intent.model_copy(
+            update={
+                "requires_clarification": False,
+                "assumptions": [*intent.assumptions, f"Confirmed: {answer_str}" if answer_str else "Confirmed as proposed"],
+            }
+        )
+        return {
+            "human_confirmed": True,
+            "human_response": answer_str,
+            "intent": updated_intent.model_dump(),
+            "clarification_required": None,
+            "latency_seconds": elapsed_base + (time.monotonic() - t0),
+            "execution_trace": _append_trace(
+                state,
+                "confirm",
+                "human_resumed",
+                response=answer_str,
+            ),
+        }
+
+    def generate(state: AgentState) -> dict[str, Any]:
+        t0 = time.monotonic()
+        token_delta: dict[str, int] | None = None
+        if deps.generate_fn is not None:
+            out = deps.generate_fn(state)
+            if isinstance(out, tuple):
+                code, token_delta = out
+            else:
+                code = out
+        elif deps.llm_client is not None:
+            code, token_delta = _llm_generate(deps.llm_client, state)
+        else:
+            raise RuntimeError("Neither generate_fn nor llm_client is configured for generate node")
+
+        elapsed = float(state.get("latency_seconds", 0.0)) + (time.monotonic() - t0)
+        return {
+            "generated_code": code,
+            "token_usage": _merge_tokens(state.get("token_usage"), token_delta),
+            "latency_seconds": elapsed,
+            "execution_trace": _append_trace(
+                state,
+                "generate",
+                f"generated_chars={len(code)}",
+                after_error=state.get("last_error_type"),
+            ),
+        }
+
+    def guard(state: AgentState) -> dict[str, Any]:
+        t0 = time.monotonic()
+        code = state.get("generated_code", "")
+        result = check_code(code)
+        elapsed = float(state.get("latency_seconds", 0.0)) + (time.monotonic() - t0)
+
+        if result.allowed:
+            return {
+                "guard_allowed": True,
+                "guard_violations": [],
+                "guard_syntax_error": False,
+                "latency_seconds": elapsed,
+                "execution_trace": _append_trace(state, "guard", "allowed"),
+            }
+
+        # AST rejection fails fast without executing or retrying
+        violations = [v.model_dump() for v in result.violations]
+        summary = "; ".join(v.message for v in result.violations)
+        if result.syntax_error:
+            raw = RawOutcome(exit_code=1, syntax_error=True, stderr=summary)
+        else:
+            raw = RawOutcome(
+                exit_code=1,
+                disallowed_operation=True,
+                disallowed_reason=summary,
+                stderr=f"DISALLOWED_OPERATION: {summary}",
+            )
+        err_type, err_msg = classify(raw)
+        assert err_type is not None
+        sig = error_signature(err_type, err_msg)
+        sigs = list(state.get("error_signatures") or [])
+        sigs.append(sig)
+        return {
+            "guard_allowed": False,
+            "guard_violations": violations,
+            "guard_syntax_error": result.syntax_error,
+            "status": "disallowed",
+            "last_error_type": err_type.value,
+            "last_error_message": err_msg,
+            "last_error_signature": sig,
+            "last_traceback": summary,
+            "error_signatures": sigs,
+            "latency_seconds": elapsed,
+            "execution_trace": _append_trace(
+                state,
+                "guard",
+                f"rejected:{err_type.value}",
+                signature=sig,
+            ),
+        }
+
+    def execute(state: AgentState) -> dict[str, Any]:
+        t0 = time.monotonic()
+        prop = deps.engine.propose(
+            state.get("generated_code", ""),
+            state["dataset_path"],
+            caller_type=state.get("caller_type", "human"),
+            pre_approved=bool(state.get("pre_approved", False)),
+            key_columns=state.get("key_columns"),
+            dtype_expectations=state.get("dtype_expectations"),
+        )
+        elapsed = float(state.get("latency_seconds", 0.0)) + (time.monotonic() - t0)
+
+        if prop.status == "STAGED":
+            return {
+                "proposal_id": prop.proposal_id,
+                "staged_path": prop.staged_path,
+                "staged_sha256": prop.staged_sha256,
+                "diff_report": prop.diff_report.model_dump() if prop.diff_report else None,
+                "status": "succeeded",
+                "last_error_type": None,
+                "last_error_message": None,
+                "last_error_signature": None,
+                "last_traceback": None,
+                "latency_seconds": elapsed,
+                "execution_trace": _append_trace(
+                    state,
+                    "execute",
+                    "staged_success",
+                    proposal_id=prop.proposal_id,
+                ),
+            }
+
+        failure = prop.exec_failure
+        assert failure is not None
+        err_type = failure.error_type
+        err_sig = failure.signature
+        traceback_text = failure.stderr or failure.message
+        seen_sigs = list(state.get("error_signatures") or [])
+
+        if prop.status == "POLICY_DENIED" or RETRY_CLASS[err_type] == RetryClass.TERMINAL:
+            seen_sigs.append(err_sig)
+            return {
+                "proposal_id": prop.proposal_id,
+                "status": "policy_denied" if prop.status == "POLICY_DENIED" else "failed",
+                "last_error_type": err_type.value,
+                "last_error_message": failure.message,
+                "last_error_signature": err_sig,
+                "last_traceback": traceback_text,
+                "error_signatures": seen_sigs,
+                "latency_seconds": elapsed,
+                "execution_trace": _append_trace(
+                    state,
+                    "execute",
+                    f"terminal:{err_type.value}",
+                    signature=err_sig,
+                ),
+            }
+
+        # Circuit breaker: halt early on repeated identical error_signature()
+        if err_sig in seen_sigs:
+            seen_sigs.append(err_sig)
+            return {
+                "proposal_id": prop.proposal_id,
+                "status": "circuit_broken",
+                "circuit_breaker_tripped": True,
+                "last_error_type": err_type.value,
+                "last_error_message": failure.message,
+                "last_error_signature": err_sig,
+                "last_traceback": traceback_text,
+                "error_signatures": seen_sigs,
+                "latency_seconds": elapsed,
+                "execution_trace": _append_trace(
+                    state,
+                    "execute",
+                    f"circuit_breaker_tripped:{err_type.value}",
+                    signature=err_sig,
+                ),
+            }
+
+        seen_sigs.append(err_sig)
+        current_retries = int(state.get("retry_count", 0))
+        effective_max = min(int(state.get("max_retries", deps.max_retries)), failure.max_retries)
+        if current_retries >= effective_max:
+            return {
+                "proposal_id": prop.proposal_id,
+                "status": "failed",
+                "last_error_type": err_type.value,
+                "last_error_message": failure.message,
+                "last_error_signature": err_sig,
+                "last_traceback": traceback_text,
+                "error_signatures": seen_sigs,
+                "latency_seconds": elapsed,
+                "execution_trace": _append_trace(
+                    state,
+                    "execute",
+                    f"retries_exhausted:{err_type.value}",
+                    signature=err_sig,
+                ),
+            }
+
+        next_retry = current_retries + 1
+        return {
+            "proposal_id": prop.proposal_id,
+            "status": "running",
+            "retry_count": next_retry,
+            "last_error_type": err_type.value,
+            "last_error_message": failure.message,
+            "last_error_signature": err_sig,
+            "last_traceback": traceback_text,
+            "error_signatures": seen_sigs,
+            "latency_seconds": elapsed,
+            "execution_trace": _append_trace(
+                state,
+                "execute",
+                f"retry_{next_retry}:{err_type.value}",
+                signature=err_sig,
+            ),
+        }
+
+    return {
+        "interpret": interpret,
+        "confirm": confirm,
+        "generate": generate,
+        "guard": guard,
+        "execute": execute,
+    }

@@ -1,0 +1,109 @@
+"""5-node LangGraph StateGraph wiring plus ask() and resume() helpers."""
+
+from __future__ import annotations
+
+import uuid
+from typing import Any
+
+from langgraph.checkpoint.memory import MemorySaver
+from langgraph.graph import END, START, StateGraph
+from langgraph.types import Command
+
+from core.contracts import MAX_RETRIES_SEMANTIC, CallerType
+from src.nodes import PipelineDeps, make_nodes
+from src.state import AgentState, make_initial_state
+
+
+def _route_after_confirm(state: AgentState) -> str:
+    if state.get("status") == "needs_clarification":
+        return END
+    return "generate"
+
+
+def _route_after_guard(state: AgentState) -> str:
+    if state.get("guard_allowed"):
+        return "execute"
+    return END
+
+
+def _route_after_execute(state: AgentState) -> str:
+    if state.get("status") == "running":
+        return "generate"
+    return END
+
+
+def build_graph(deps: PipelineDeps, *, checkpointer: Any | None = None) -> Any:
+    """Compile the 5-node LangGraph workflow with checkpointing enabled."""
+    nodes = make_nodes(deps)
+    workflow = StateGraph(AgentState)
+
+    workflow.add_node("interpret", nodes["interpret"])
+    workflow.add_node("confirm", nodes["confirm"])
+    workflow.add_node("generate", nodes["generate"])
+    workflow.add_node("guard", nodes["guard"])
+    workflow.add_node("execute", nodes["execute"])
+
+    workflow.add_edge(START, "interpret")
+    workflow.add_edge("interpret", "confirm")
+    workflow.add_conditional_edges(
+        "confirm",
+        _route_after_confirm,
+        {"generate": "generate", END: END},
+    )
+    workflow.add_edge("generate", "guard")
+    workflow.add_conditional_edges(
+        "guard",
+        _route_after_guard,
+        {"execute": "execute", END: END},
+    )
+    workflow.add_conditional_edges(
+        "execute",
+        _route_after_execute,
+        {"generate": "generate", END: END},
+    )
+
+    saver = checkpointer if checkpointer is not None else MemorySaver()
+    return workflow.compile(checkpointer=saver)
+
+
+def ask(
+    graph: Any,
+    *,
+    query: str,
+    dataset_path: str,
+    caller_type: CallerType = "human",
+    thread_id: str | None = None,
+    pre_approved: bool = False,
+    max_retries: int = MAX_RETRIES_SEMANTIC,
+    key_columns: list[str] | None = None,
+    dtype_expectations: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Start a pipeline run and return the resulting state dict (or interrupt payload)."""
+    active_thread_id = thread_id or uuid.uuid4().hex
+    initial_state = make_initial_state(
+        thread_id=active_thread_id,
+        query=query,
+        dataset_path=dataset_path,
+        caller_type=caller_type,
+        pre_approved=pre_approved,
+        max_retries=max_retries,
+        key_columns=key_columns,
+        dtype_expectations=dtype_expectations,
+    )
+    config = {"configurable": {"thread_id": active_thread_id}}
+    result = dict(graph.invoke(initial_state, config=config))
+    result["thread_id"] = active_thread_id
+    return result
+
+
+def resume(
+    graph: Any,
+    *,
+    thread_id: str,
+    response: Any,
+) -> dict[str, Any]:
+    """Resume a paused human-in-the-loop graph run from a LangGraph interrupt()."""
+    config = {"configurable": {"thread_id": thread_id}}
+    result = dict(graph.invoke(Command(resume=response), config=config))
+    result["thread_id"] = thread_id
+    return result

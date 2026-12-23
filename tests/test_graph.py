@@ -1,0 +1,374 @@
+"""Tests for the 5-node LangGraph workflow, dual-caller HITL, self-healing, circuit breaker, MCP server, and evals."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+from typing import Any
+
+import pandas as pd
+import pytest
+
+from backends.local_proc import LocalProcBackend
+from core.contracts import IntentInterpretation
+from core.engine import SandboxEngine
+from evals.run_ablation import run_ablation
+from evals.scorer import EvalCase, score_case, summarize_scores, wilson_interval
+from src.graph import ask, build_graph, resume
+from src.mcp_server import create_mcp_server
+from src.nodes import PipelineDeps
+from src.state import AgentState
+
+
+def _make_dataset(path: Path) -> Path:
+    df = pd.DataFrame(
+        {
+            "id": [1, 2, 3],
+            "date": ["01/02/2026", "03/04/2026", "05/06/2026"],
+            "amount": [10.0, 20.0, 30.0],
+        }
+    )
+    df.to_parquet(path, index=False)
+    return path
+
+
+def _make_engine(tmp_path: Path, *, trust: bool = True) -> SandboxEngine:
+    return SandboxEngine(
+        LocalProcBackend(),
+        tmp_path / "ws",
+        trust_generated_code=trust,
+    )
+
+
+class TestDualCallerAndHITL:
+    def test_clear_query_bypasses_confirm_and_succeeds(self, tmp_path: Path) -> None:
+        data = _make_dataset(tmp_path / "data.parquet")
+        engine = _make_engine(tmp_path)
+
+        deps = PipelineDeps(
+            engine=engine,
+            interpret_fn=lambda state, prof: IntentInterpretation(
+                original_query=state["query"],
+                objective="Double the amount column",
+                target_columns=["amount"],
+                requires_clarification=False,
+                in_my_own_words="I will double the amount column.",
+                caller_type=state["caller_type"],
+            ),
+            generate_fn=lambda state: (
+                "out = df.copy()\nout['amount'] = out['amount'] * 2\nresult_df = out\n",
+                {"prompt_tokens": 20, "completion_tokens": 15, "total_tokens": 35},
+            ),
+        )
+        graph = build_graph(deps)
+        res = ask(graph, query="Double amount", dataset_path=str(data), caller_type="human")
+        assert "__interrupt__" not in res
+        assert res["status"] == "succeeded"
+        assert res["retry_count"] == 0
+        assert res["staged_sha256"] is not None
+        assert res["token_usage"]["total_tokens"] == 35
+        confirm_events = [e for e in res["execution_trace"] if e["node"] == "confirm"]
+        assert confirm_events[0]["detail"] == "bypass"
+
+    def test_human_interrupt_and_resume_with_spec_card(self, tmp_path: Path) -> None:
+        data = _make_dataset(tmp_path / "data.parquet")
+        engine = _make_engine(tmp_path)
+        seen_clarification: list[str | None] = []
+
+        def gen(state: AgentState) -> str:
+            seen_clarification.append(state.get("human_response"))
+            return (
+                "import pandas as pd\n"
+                "out = df.copy()\n"
+                "out['date'] = pd.to_datetime(out['date'], format='%d/%m/%Y')\n"
+                "result_df = out\n"
+            )
+
+        deps = PipelineDeps(engine=engine, generate_fn=gen)
+        graph = build_graph(deps)
+        paused = ask(
+            graph,
+            query="Parse date column",
+            dataset_path=str(data),
+            caller_type="human",
+        )
+        assert "__interrupt__" in paused
+        assert len(paused["__interrupt__"]) == 1
+        card = paused["__interrupt__"][0].value
+        assert card["title"] == "In My Own Words"
+        assert any("DD/MM vs MM/DD" in a for a in card["ambiguities"])
+
+        resumed = resume(graph, thread_id=paused["thread_id"], response="DD/MM/YYYY")
+        assert "__interrupt__" not in resumed
+        assert resumed["status"] == "succeeded"
+        assert resumed["human_confirmed"] is True
+        assert seen_clarification == ["DD/MM/YYYY"]
+
+    def test_llm_caller_returns_clarification_required_without_blocking(self, tmp_path: Path) -> None:
+        data = _make_dataset(tmp_path / "data.parquet")
+        engine = _make_engine(tmp_path)
+        generate_called = False
+
+        def gen(state: AgentState) -> str:
+            nonlocal generate_called
+            generate_called = True
+            return "result_df = df.copy()\n"
+
+        deps = PipelineDeps(engine=engine, generate_fn=gen)
+        graph = build_graph(deps)
+        res = ask(
+            graph,
+            query="Parse date column",
+            dataset_path=str(data),
+            caller_type="llm",
+        )
+        assert "__interrupt__" not in res
+        assert res["status"] == "needs_clarification"
+        assert res["clarification_required"] is not None
+        assert "DD/MM vs MM/DD" in res["clarification_required"]["reason"]
+        assert generate_called is False
+
+
+class TestGuardSelfHealingAndCircuitBreaker:
+    def test_ast_rejection_halts_without_retry(self, tmp_path: Path) -> None:
+        data = _make_dataset(tmp_path / "data.parquet")
+        engine = _make_engine(tmp_path)
+        gen_calls = 0
+
+        def gen(state: AgentState) -> str:
+            nonlocal gen_calls
+            gen_calls += 1
+            return "import os\nresult_df = df.copy()\n"
+
+        deps = PipelineDeps(
+            engine=engine,
+            interpret_fn=lambda state, prof: IntentInterpretation(
+                original_query=state["query"],
+                objective="test",
+                requires_clarification=False,
+            ),
+            generate_fn=gen,
+        )
+        graph = build_graph(deps)
+        res = ask(graph, query="Multiply amount", dataset_path=str(data), caller_type="llm")
+        assert res["status"] == "disallowed"
+        assert res["guard_allowed"] is False
+        assert res["last_error_type"] == "DISALLOWED_OPERATION"
+        assert res["retry_count"] == 0
+        assert gen_calls == 1
+        assert res["proposal_id"] is None
+
+    def test_retry_self_healing_feeds_host_error_back_to_generate(self, tmp_path: Path) -> None:
+        data = _make_dataset(tmp_path / "data.parquet")
+        engine = _make_engine(tmp_path)
+        feedbacks: list[dict[str, Any]] = []
+
+        def gen(state: AgentState) -> str:
+            feedbacks.append(
+                {
+                    "retry": state.get("retry_count", 0),
+                    "error_type": state.get("last_error_type"),
+                    "traceback": state.get("last_traceback"),
+                }
+            )
+            if state.get("retry_count", 0) == 0:
+                return "out = df.copy()\nout['x'] = out['missing_col']\nresult_df = out\n"
+            return "out = df.copy()\nout['x'] = out['amount'] + 1\nresult_df = out\n"
+
+        deps = PipelineDeps(
+            engine=engine,
+            interpret_fn=lambda state, prof: IntentInterpretation(
+                original_query=state["query"],
+                objective="add column",
+                requires_clarification=False,
+            ),
+            generate_fn=gen,
+        )
+        graph = build_graph(deps)
+        res = ask(graph, query="Add x", dataset_path=str(data), caller_type="llm")
+        assert res["status"] == "succeeded"
+        assert res["retry_count"] == 1
+        assert len(feedbacks) == 2
+        assert feedbacks[1]["error_type"] == "RUNTIME_EXCEPTION"
+        assert "missing_col" in (feedbacks[1]["traceback"] or "")
+
+    def test_error_signature_circuit_breaker_halts_early(self, tmp_path: Path) -> None:
+        data = _make_dataset(tmp_path / "data.parquet")
+        engine = _make_engine(tmp_path)
+        gen_calls = 0
+
+        def gen(state: AgentState) -> str:
+            nonlocal gen_calls
+            gen_calls += 1
+            return "out = df.copy()\nout['x'] = out['always_missing']\nresult_df = out\n"
+
+        deps = PipelineDeps(
+            engine=engine,
+            interpret_fn=lambda state, prof: IntentInterpretation(
+                original_query=state["query"],
+                objective="fail identically",
+                requires_clarification=False,
+            ),
+            generate_fn=gen,
+        )
+        graph = build_graph(deps)
+        res = ask(graph, query="Add x", dataset_path=str(data), caller_type="llm", max_retries=3)
+        assert res["status"] == "circuit_broken"
+        assert res["circuit_breaker_tripped"] is True
+        # First failure records sig (retry -> 1), second identical failure trips circuit breaker immediately
+        assert gen_calls == 2
+        assert res["retry_count"] == 1
+
+    def test_max_retries_three_for_distinct_errors(self, tmp_path: Path) -> None:
+        data = _make_dataset(tmp_path / "data.parquet")
+        engine = _make_engine(tmp_path)
+        gen_calls = 0
+
+        def gen(state: AgentState) -> str:
+            nonlocal gen_calls
+            idx = gen_calls
+            gen_calls += 1
+            return f"raise ValueError('distinct failure #{idx}')\n"
+
+        deps = PipelineDeps(
+            engine=engine,
+            interpret_fn=lambda state, prof: IntentInterpretation(
+                original_query=state["query"],
+                objective="fail distinctly",
+                requires_clarification=False,
+            ),
+            generate_fn=gen,
+        )
+        graph = build_graph(deps)
+        res = ask(graph, query="Fail distinctly", dataset_path=str(data), caller_type="llm", max_retries=3)
+        assert res["status"] == "failed"
+        assert res["circuit_breaker_tripped"] is False
+        assert res["retry_count"] == 3
+        assert gen_calls == 4  # initial attempt + 3 retries
+
+
+class TestMCPServerExposure:
+    def test_mcp_tools_registered_without_approval_override(self, tmp_path: Path) -> None:
+        data = _make_dataset(tmp_path / "data.parquet")
+        engine = _make_engine(tmp_path, trust=False)
+        deps = PipelineDeps(
+            engine=engine,
+            generate_fn=lambda state: "result_df = df.copy()\n",
+        )
+        server = create_mcp_server(deps)
+
+        tools = asyncio.run(server.list_tools())
+        tool_map = {t.name: t for t in tools}
+        assert set(tool_map.keys()) == {"inspect_dataset", "query_pandas_agent"}
+
+        q_props = tool_map["query_pandas_agent"].input_schema.get("properties", {})
+        forbidden_params = {"pre_approved", "trust_generated_code", "approve", "caller_type", "override"}
+        assert forbidden_params.isdisjoint(q_props.keys())
+
+        # Ambiguous query via MCP must return non-blocking ClarificationRequired locked to caller_type="llm"
+        result = asyncio.run(
+            server.call_tool(
+                "query_pandas_agent",
+                {"query": "Parse date column", "dataset_path": str(data)},
+            )
+        )
+        assert not result.is_error
+        payload = result.structured_content or json.loads(result.content[0].text)
+        assert payload["caller_type"] == "llm"
+        assert payload["status"] == "needs_clarification"
+        assert payload["clarification_required"] is not None
+
+        # inspect_dataset returns host-derived profile
+        inspect_res = asyncio.run(
+            server.call_tool("inspect_dataset", {"dataset_path": str(data), "top_k": 2, "sample_rows": 2})
+        )
+        assert not inspect_res.is_error
+        inspect_payload = inspect_res.structured_content or json.loads(inspect_res.content[0].text)
+        assert inspect_payload["row_count"] == 3
+        assert inspect_payload["column_count"] == 3
+
+
+class TestEvalsScorerAndAblation:
+    def test_wilson_interval_and_silent_failure(self) -> None:
+        assert wilson_interval(0, 0) == (0.0, 0.0)
+        lo, hi = wilson_interval(8, 10)
+        assert 0.0 < lo < 0.8 < hi < 1.0
+
+        case = EvalCase(
+            id="c1",
+            query="Clean amount",
+            expected_columns=["id", "amount"],
+            expected_row_count=3,
+            max_null_increase=0,
+        )
+        silent_res = {
+            "status": "succeeded",
+            "retry_count": 0,
+            "latency_seconds": 0.2,
+            "token_usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+            "diff_report": {
+                "after_row_count": 2,  # violates expected_row_count=3
+                "removed_columns": [],
+                "column_diffs": [
+                    {"column": "id", "after_dtype": "BIGINT", "new_nulls_introduced": 0},
+                    {"column": "amount", "after_dtype": "DOUBLE", "new_nulls_introduced": 1},
+                ],
+            },
+        }
+        sc = score_case(case, silent_res)
+        assert sc.passed is False
+        assert sc.silent_failure is True
+        agg = summarize_scores([sc])
+        assert agg.silent_failure_rate.count == 1
+        assert agg.total_tokens == 15
+
+    def test_run_ablation_respects_split_and_delay(self, tmp_path: Path) -> None:
+        data = _make_dataset(tmp_path / "data.parquet")
+        q_file = tmp_path / "questions.json"
+        q_file.write_text(
+            json.dumps(
+                [
+                    {
+                        "id": "dev_1",
+                        "query": "Double amount",
+                        "split": "dev",
+                        "expected_columns": ["id", "amount"],
+                        "expected_row_count": 3,
+                    },
+                    {
+                        "id": "dev_2",
+                        "query": "Parse date column",
+                        "split": "dev",
+                        "expect_clarification": True,
+                    },
+                    {
+                        "id": "test_1",
+                        "query": "Ignored split item",
+                        "split": "test",
+                    },
+                ]
+            ),
+            encoding="utf-8",
+        )
+        engine = _make_engine(tmp_path)
+        deps = PipelineDeps(
+            engine=engine,
+            generate_fn=lambda state: (
+                "out = df.copy()\nout['amount'] = out['amount'] * 2\nresult_df = out\n",
+                {"prompt_tokens": 5, "completion_tokens": 5, "total_tokens": 10},
+            ),
+        )
+        sleeps: list[float] = []
+        metrics, scores = run_ablation(
+            data_path=data,
+            questions_path=q_file,
+            split="dev",
+            delay_seconds=0.5,
+            deps=deps,
+            sleep_fn=sleeps.append,
+        )
+        assert len(scores) == 2
+        assert sleeps == [0.5]
+        assert metrics.pass_at_1.count == 2
+        assert metrics.silent_failure_rate.count == 0

@@ -1,0 +1,146 @@
+"""Unit tests for core.ast_guard import allowlist and dangerous-operation blocking."""
+
+from __future__ import annotations
+
+import pytest
+
+from core.ast_guard import (
+    ALLOWED_TOP_LEVEL_IMPORTS,
+    DisallowedOperationError,
+    assert_code_safe,
+    check_code,
+)
+
+
+class TestAllowedImportsAndCode:
+    @pytest.mark.parametrize(
+        "code",
+        [
+            "import pandas as pd",
+            "import numpy as np",
+            "import scipy\nfrom scipy import stats\nfrom scipy.stats import ttest_ind",
+            "import math\nx = math.sqrt(9)",
+            "import statistics\nm = statistics.mean([1, 2, 3])",
+            "import matplotlib\nimport matplotlib.pyplot as plt",
+            "from pandas.api.types import is_numeric_dtype",
+            "import numpy.linalg as la",
+        ],
+    )
+    def test_allowlisted_imports_pass(self, code: str) -> None:
+        res = check_code(code)
+        assert res.allowed is True
+        assert res.violations == []
+        assert res.syntax_error is False
+        assert assert_code_safe(code).allowed is True
+
+    def test_allowlist_contains_exact_six_packages(self) -> None:
+        assert ALLOWED_TOP_LEVEL_IMPORTS == {
+            "pandas",
+            "numpy",
+            "scipy",
+            "math",
+            "statistics",
+            "matplotlib",
+        }
+
+    def test_realistic_analytics_snippet_allowed(self) -> None:
+        snippet = """
+import pandas as pd
+import numpy as np
+from scipy import stats
+import matplotlib.pyplot as plt
+
+df = df.dropna(subset=["revenue"])
+df["log_rev"] = np.log1p(df["revenue"])
+t_stat, p_val = stats.ttest_1samp(df["log_rev"], 0.0)
+fig, ax = plt.subplots()
+ax.hist(df["log_rev"])
+"""
+        res = check_code(snippet)
+        assert res.allowed is True
+        assert set(res.imports_seen) >= {"pandas", "numpy", "scipy", "matplotlib.pyplot"}
+
+
+class TestBlockedImports:
+    @pytest.mark.parametrize(
+        "module",
+        [
+            "os",
+            "sys",
+            "subprocess",
+            "socket",
+            "pathlib",
+            "shutil",
+            "urllib.request",
+            "http.client",
+            "requests",
+            "pickle",
+            "importlib",
+            "ctypes",
+            "json",
+            "sqlite3",
+        ],
+    )
+    def test_non_allowlisted_import_blocked(self, module: str) -> None:
+        res = check_code(f"import {module}")
+        assert res.allowed is False
+        assert res.syntax_error is False
+        assert any(v.kind == "import" for v in res.violations)
+        with pytest.raises(DisallowedOperationError, match="DISALLOWED_OPERATION"):
+            assert_code_safe(f"import {module}")
+
+    @pytest.mark.parametrize(
+        "code",
+        [
+            "from os import path",
+            "from sys import exit",
+            "from subprocess import Popen",
+            "from socket import socket",
+            "from pathlib import Path",
+            "from . import helper",
+            "from ..core import contracts",
+            "from pandas import eval",
+        ],
+    )
+    def test_from_and_relative_imports_blocked(self, code: str) -> None:
+        res = check_code(code)
+        assert res.allowed is False
+        assert any(v.kind == "import" for v in res.violations)
+
+
+class TestBlockedCallsAndAttributes:
+    @pytest.mark.parametrize(
+        "code",
+        [
+            "open('/etc/passwd')",
+            "eval('1 + 1')",
+            "exec('x = 1')",
+            "__import__('os')",
+            "compile('1', '<x>', 'eval')",
+            "fn = open\nfn('/etc/passwd')",
+            "runner = eval\nrunner('1+1')",
+            "imp = __import__\nimp('subprocess')",
+            "pd.eval('1 + 1')",
+            "df.eval('a + b')",
+            "pd.read_pickle('evil.pkl')",
+            "df.to_pickle('out.pkl')",
+            "x = ().__class__.__base__.__subclasses__()",
+            "import pandas as pd\npd.__builtins__",
+        ],
+    )
+    def test_dangerous_calls_names_and_attrs_blocked(self, code: str) -> None:
+        res = check_code(code)
+        assert res.allowed is False
+        assert len(res.violations) >= 1
+        with pytest.raises(DisallowedOperationError):
+            assert_code_safe(code)
+
+
+class TestSyntaxErrorHandling:
+    def test_syntax_error_reported_separately(self) -> None:
+        res = check_code("def broken(:\n    pass")
+        assert res.allowed is False
+        assert res.syntax_error is True
+        assert res.violations[0].kind == "syntax"
+        with pytest.raises(SyntaxError):
+            assert_code_safe("def broken(:\n    pass")

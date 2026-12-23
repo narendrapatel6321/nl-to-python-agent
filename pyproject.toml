@@ -1,0 +1,33 @@
+[project]
+name = "nl-to-pandas-agent"
+version = "0.1.0"
+description = "Standalone, dataset-agnostic Python/Pandas analytics agent with capability-driven sandboxing."
+requires-python = ">=3.11"
+dependencies = [
+    "pydantic>=2",
+    "pydantic-settings",
+    "langgraph",
+    "pandas",
+    "numpy",
+    "scipy",
+    "matplotlib",
+    "pyarrow",
+    "duckdb",
+    "mcp[cli]",
+    "psutil>=7.2.2",
+]
+
+[dependency-groups]
+dev = [
+    "pytest",
+]
+
+[tool.uv]
+package = false
+constraint-dependencies = [
+    "cryptography<49; sys_platform == 'darwin' and platform_machine == 'x86_64'",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
