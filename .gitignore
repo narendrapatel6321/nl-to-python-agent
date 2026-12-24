@@ -24,8 +24,9 @@ staging/
 snapshots/
 jobs/
 
-# Evaluation outputs
+# Evaluation outputs & generated benchmark datasets
 evals/results/*.json
+evals/data/
 
 # OS metadata
 .DS_Store
