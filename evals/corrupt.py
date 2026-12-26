@@ -303,7 +303,7 @@ def inject_corruptions(
 
     # 4. Mixed dtypes in numeric columns ("1,200", "$45.50", "error", "N/A", "-")
     for col in mixed_num_cols:
-        raw_vals = [str(v) for v in df[col].tolist()]
+        raw_vals: list[str | None] = [str(v) for v in df[col].tolist()]
         chosen = _pick_indices(rng, n_rows, max(6, n_rows // 12))
         for pos, idx in enumerate(chosen):
             token = MIXED_NUMERIC_TOKENS[pos % len(MIXED_NUMERIC_TOKENS)]
@@ -315,7 +315,7 @@ def inject_corruptions(
         if col == null_metric_col:
             extra_nulls = _pick_indices(rng, n_rows, max(4, n_rows // 20), exclude=set(chosen))
             for idx in extra_nulls:
-                raw_vals[idx] = None  # type: ignore[assignment]
+                raw_vals[idx] = None
                 counts["null_metric_cells"] += 1
         df[col] = pd.Series(raw_vals, dtype="string")
 
@@ -426,8 +426,8 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     seeds = (args.seed,) if args.seed is not None else DEFAULT_SEEDS
-    keys: tuple[DatasetKey, ...] = (
-        tuple(DATASET_SPECS.keys()) if args.dataset == "all" else (args.dataset,)  # type: ignore[assignment]
+    keys: list[DatasetKey] = (
+        list(DATASET_SPECS.keys()) if args.dataset == "all" else [args.dataset]
     )
     generated = [
         asdict(generate_dataset(k, seed=s, output_dir=args.output_dir))

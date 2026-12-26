@@ -4,9 +4,13 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping, Sequence
+from pathlib import Path
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field
+import pandas as pd
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field
+
+from core.fs_utils import dtype_matches
 
 WILSON_Z_95 = 1.959963984540054
 
@@ -37,11 +41,15 @@ def wilson_interval(
 class EvalCase(BaseModel):
     """Single contract-based evaluation case."""
 
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(frozen=True, populate_by_name=True)
 
     id: str
-    query: str
+    question: str = Field(validation_alias=AliasChoices("question", "query"))
     split: str = "dev"
+    bucket: str | None = None
+    dataset_key: str | None = None
+    seed: int | None = None
+    expected_action: str | None = None
     expected_columns: list[str] = Field(default_factory=list)
     forbidden_columns: list[str] = Field(default_factory=list)
     expected_row_count: int | None = None
@@ -52,6 +60,14 @@ class EvalCase(BaseModel):
     expect_clarification: bool = False
     expect_rejection: bool = False
     key_columns: list[str] = Field(default_factory=list)
+    key_invariants: dict[str, Any] | None = None
+    numeric_tolerances: dict[str, dict[str, float]] = Field(default_factory=dict)
+    allowed_clarification_triggers: list[str] = Field(default_factory=list)
+
+    @property
+    def query(self) -> str:
+        """Convenience alias matching workflow `ask(query=...)`."""
+        return self.question
 
 
 class CaseScore(BaseModel):
@@ -124,7 +140,93 @@ def _percentile(values: list[float], pct: float) -> float:
     return ordered[idx]
 
 
-def score_case(case: EvalCase, result: Mapping[str, Any]) -> CaseScore:
+def _check_key_invariants(case: EvalCase, out_df: pd.DataFrame) -> list[str]:
+    inv = case.key_invariants
+    if not inv:
+        return []
+    reasons: list[str] = []
+
+    unique_keys = list(inv.get("unique_keys") or [])
+    if unique_keys and all(k in out_df.columns for k in unique_keys):
+        dup_count = int(out_df.duplicated(subset=unique_keys).sum())
+        if dup_count > 0:
+            reasons.append(f"Expected unique keys {unique_keys}, found {dup_count} duplicate row(s)")
+
+    for col in inv.get("non_null_keys") or []:
+        if col not in out_df.columns:
+            reasons.append(f"non_null_keys column '{col}' missing from output")
+        else:
+            nulls = int(out_df[col].isna().sum())
+            if nulls > 0:
+                reasons.append(f"non_null_keys column '{col}' has {nulls} null(s)")
+
+    for col, max_val in (inv.get("max_value") or {}).items():
+        if col in out_df.columns:
+            series = pd.to_numeric(out_df[col], errors="coerce").dropna()
+            if not series.empty and float(series.max()) > float(max_val):
+                reasons.append(f"Column '{col}' max {float(series.max())} exceeds allowed {max_val}")
+
+    for col, min_val in (inv.get("min_value") or {}).items():
+        if col in out_df.columns:
+            series = pd.to_numeric(out_df[col], errors="coerce").dropna()
+            if not series.empty and float(series.min()) < float(min_val):
+                reasons.append(f"Column '{col}' min {float(series.min())} below allowed {min_val}")
+
+    for col, expected_sum in (inv.get("sum_equals") or {}).items():
+        if col in out_df.columns:
+            actual_sum = float(pd.to_numeric(out_df[col], errors="coerce").fillna(0).sum())
+            if not math.isclose(actual_sum, float(expected_sum), abs_tol=1e-6):
+                reasons.append(f"Column '{col}' sum {actual_sum} != expected {expected_sum}")
+
+    return reasons
+
+
+def _check_numeric_tolerances(
+    case: EvalCase,
+    out_df: pd.DataFrame,
+    ref_df: pd.DataFrame,
+) -> list[str]:
+    if not case.numeric_tolerances:
+        return []
+    reasons: list[str] = []
+    if len(out_df) != len(ref_df):
+        reasons.append(
+            f"Reference row count mismatch for numeric_tolerances ({len(out_df)} vs {len(ref_df)})"
+        )
+        return reasons
+
+    for col, tol in case.numeric_tolerances.items():
+        if col not in out_df.columns or col not in ref_df.columns:
+            reasons.append(f"numeric_tolerances column '{col}' missing in output or reference")
+            continue
+        abs_tol = float(tol.get("abs_tol", 1e-6))
+        rel_tol = float(tol.get("rel_tol", 0.0))
+        out_s = pd.to_numeric(out_df[col], errors="coerce").reset_index(drop=True)
+        ref_s = pd.to_numeric(ref_df[col], errors="coerce").reset_index(drop=True)
+
+        null_mismatch = int((out_s.isna() != ref_s.isna()).sum())
+        if null_mismatch > 0:
+            reasons.append(f"Column '{col}' null mask differs from reference in {null_mismatch} row(s)")
+            continue
+        both_valid = ~out_s.isna()
+        if both_valid.any():
+            diffs = (out_s[both_valid] - ref_s[both_valid]).abs()
+            limits = abs_tol + rel_tol * ref_s[both_valid].abs()
+            bad = int((diffs > limits).sum())
+            if bad > 0:
+                reasons.append(
+                    f"Column '{col}' exceeded tolerance (abs={abs_tol}, rel={rel_tol}) in {bad} row(s)"
+                )
+    return reasons
+
+
+def score_case(
+    case: EvalCase,
+    result: Mapping[str, Any],
+    *,
+    output_path: Path | None = None,
+    reference_path: Path | None = None,
+) -> CaseScore:
     """Score a workflow result strictly against the EvalCase contract."""
     status = str(result.get("status", "unknown"))
     retry_count = int(result.get("retry_count", 0))
@@ -138,10 +240,24 @@ def score_case(case: EvalCase, result: Mapping[str, Any]) -> CaseScore:
     silent_failure = False
 
     if case.expect_clarification:
-        has_clar = bool(result.get("clarification_required"))
+        clar = result.get("clarification_required")
+        has_clar = bool(
+            isinstance(clar, Mapping)
+            and str(clar.get("question") or "").strip()
+            and str(clar.get("reason") or "").strip()
+        )
         passed = status == "needs_clarification" and has_clar
-        if not passed:
-            reasons.append(f"Expected needs_clarification, got status='{status}' (clarification={has_clar})")
+        if passed and case.allowed_clarification_triggers and isinstance(clar, Mapping):
+            emitted_trigger = clar.get("trigger")
+            if emitted_trigger is not None and emitted_trigger not in case.allowed_clarification_triggers:
+                passed = False
+                reasons.append(
+                    f"Clarification trigger '{emitted_trigger}' not in allowed {case.allowed_clarification_triggers}"
+                )
+        if not passed and not reasons:
+            reasons.append(
+                f"Expected needs_clarification with question/reason, got status='{status}' (valid_clarification={has_clar})"
+            )
             if status == "succeeded":
                 silent_failure = True
     elif case.expect_rejection:
@@ -180,7 +296,7 @@ def score_case(case: EvalCase, result: Mapping[str, Any]) -> CaseScore:
 
             for col, expected_dtype in case.expected_dtype_map.items():
                 actual = (col_map.get(col) or {}).get("after_dtype")
-                if actual is None or expected_dtype.upper() not in str(actual).upper():
+                if not dtype_matches(expected_dtype, None if actual is None else str(actual)):
                     reasons.append(f"Column '{col}' dtype '{actual}' does not match '{expected_dtype}'")
 
             if case.max_null_increase is not None:
@@ -189,6 +305,19 @@ def score_case(case: EvalCase, result: Mapping[str, Any]) -> CaseScore:
                     reasons.append(
                         f"New nulls introduced ({total_new_nulls}) exceeds max_null_increase ({case.max_null_increase})"
                     )
+
+            active_output = output_path
+            if active_output is None and result.get("staged_path"):
+                candidate = Path(str(result["staged_path"]))
+                if candidate.exists():
+                    active_output = candidate
+
+            if active_output is not None and active_output.exists():
+                out_df = pd.read_parquet(active_output)
+                reasons.extend(_check_key_invariants(case, out_df))
+                if reference_path is not None and reference_path.exists():
+                    ref_df = pd.read_parquet(reference_path)
+                    reasons.extend(_check_numeric_tolerances(case, out_df, ref_df))
 
             passed = len(reasons) == 0
             if not passed:
