@@ -175,11 +175,19 @@ def _heuristic_interpret(state: AgentState, profile: DatasetProfile) -> IntentIn
 
 def _llm_interpret(llm_client: LLMClient, state: AgentState, profile: DatasetProfile) -> IntentInterpretation:
     system_prompt = (
-        "You are an analytics planner. Return ONLY a JSON object with keys: "
+        "You are a careful analytics planner. Return ONLY a JSON object with keys: "
         "objective (str), target_columns (list[str]), assumptions (list[str]), "
         "ambiguities (list[str]), date_format_hint ('DMY'|'MDY'|'ISO'|'unknown'|null), "
         "requires_clarification (bool), clarification_questions (list[str]), "
-        "in_my_own_words (str), confidence (float 0..1)."
+        "in_my_own_words (str), confidence (float 0..1).\n"
+        "Set requires_clarification=true (with concrete ambiguities and clarification_questions) whenever:\n"
+        "- The query asks to parse/filter/group a date column whose shape_clusters show '99/99/9999' "
+        "and neither the query nor clarification specifies DD/MM vs MM/DD (DMY vs MDY).\n"
+        "- The request is vague or underspecified (e.g., 'clean it', 'fix it', 'analyze', no target metric or column).\n"
+        "- The query asks to remove outliers, fix bad values, drop invalid rows, or deduplicate duplicates "
+        "without specifying a concrete rule/threshold/tiebreaker (e.g., keep first/last/latest).\n"
+        "When the query already gives explicit columns and rules (including explicit DD/MM/YYYY or MM/DD/YYYY "
+        "or keep-first dedup), set requires_clarification=false."
     )
     profile_summary = _compact_profile_for_prompt(profile.model_dump())
     user_prompt = (
@@ -197,15 +205,36 @@ def _llm_interpret(llm_client: LLMClient, state: AgentState, profile: DatasetPro
     parsed = _extract_json_object(raw_text)
     raw_conf = parsed.get("confidence")
     confidence = 0.5 if raw_conf is None else max(0.0, min(1.0, float(raw_conf)))
+
+    ambiguities = list(parsed.get("ambiguities") or [])
+    questions = list(parsed.get("clarification_questions") or [])
+    requires_clarification = bool(parsed.get("requires_clarification", False))
+    date_format_hint = parsed.get("date_format_hint")
+
+    # Preserve deterministic host-detected ambiguities (slash dates, bare vague prompts) if the LLM missed them.
+    if not state.get("human_response"):
+        host_check = _heuristic_interpret(state, profile)
+        if host_check.requires_clarification:
+            requires_clarification = True
+            for amb in host_check.ambiguities:
+                if amb not in ambiguities:
+                    ambiguities.append(amb)
+            for q in host_check.clarification_questions:
+                if q not in questions:
+                    questions.append(q)
+            if host_check.date_format_hint == "unknown":
+                date_format_hint = "unknown"
+            confidence = min(confidence, host_check.confidence)
+
     return IntentInterpretation(
         original_query=state["query"],
         objective=str(parsed.get("objective") or state["query"]),
         target_columns=list(parsed.get("target_columns") or []),
         assumptions=list(parsed.get("assumptions") or []),
-        ambiguities=list(parsed.get("ambiguities") or []),
-        date_format_hint=parsed.get("date_format_hint"),
-        requires_clarification=bool(parsed.get("requires_clarification", False)),
-        clarification_questions=list(parsed.get("clarification_questions") or []),
+        ambiguities=ambiguities,
+        date_format_hint=date_format_hint,
+        requires_clarification=requires_clarification,
+        clarification_questions=questions,
         in_my_own_words=str(parsed.get("in_my_own_words") or state["query"]),
         caller_type=state.get("caller_type", "human"),
         confidence=confidence,

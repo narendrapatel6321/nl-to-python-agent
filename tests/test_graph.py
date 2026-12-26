@@ -344,6 +344,53 @@ class TestGuardSelfHealingAndCircuitBreaker:
         code_none, _ = _llm_generate(client, {"query": "copy", "dataset_profile": {}, "intent": {}})
         assert code_none == ""
 
+    def test_llm_interpret_preserves_host_ambiguity_when_llm_misses_it(self) -> None:
+        from unittest.mock import MagicMock
+        from core.profiler import ColumnProfile, DatasetProfile, ShapeCluster
+        from src.nodes import _llm_interpret
+
+        date_profile = DatasetProfile(
+            path="orders.parquet",
+            row_count=10,
+            column_count=1,
+            columns=[
+                ColumnProfile(
+                    name="order_date",
+                    arrow_type="string",
+                    row_count=10,
+                    null_count=0,
+                    non_null_count=10,
+                    distinct_estimate=10,
+                    shape_clusters=[ShapeCluster(shape="99/99/9999", count=10, masked_example="99/99/9999")],
+                )
+            ],
+        )
+        client = MagicMock()
+        client.complete.return_value = (
+            '{"objective":"parse order_date","requires_clarification":false,"confidence":0.9}'
+        )
+        # Ambiguous prompt without DMY/MDY must stay flagged
+        amb = _llm_interpret(client, {"query": "Parse the order_date column", "caller_type": "llm"}, date_profile)
+        assert amb.requires_clarification is True
+        assert amb.date_format_hint == "unknown"
+        assert any("DD/MM vs MM/DD" in a for a in amb.ambiguities)
+
+        # Explicit DD/MM/YYYY prompt stays clear
+        clear = _llm_interpret(
+            client,
+            {"query": "Parse order_date explicitly as DD/MM/YYYY", "caller_type": "llm"},
+            date_profile,
+        )
+        assert clear.requires_clarification is False
+
+        # Once human clarification is provided, do not re-trigger host ambiguity
+        resolved = _llm_interpret(
+            client,
+            {"query": "Parse the order_date column", "caller_type": "human", "human_response": "DD/MM/YYYY"},
+            date_profile,
+        )
+        assert resolved.requires_clarification is False
+
     def test_max_retries_three_for_distinct_errors(self, tmp_path: Path) -> None:
         data = _make_dataset(tmp_path / "data.parquet")
         engine = _make_engine(tmp_path)
