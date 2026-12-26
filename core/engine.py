@@ -15,7 +15,6 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from backends.local_proc import make_writable_tree, sha256_file
 from core.ast_guard import check_code
 from core.contracts import (
     CallerType,
@@ -29,7 +28,7 @@ from core.contracts import (
     classify,
 )
 from core.diff_engine import DiffReport, diff_parquet
-from core.profiler import open_regular_file_nofollow
+from core.fs_utils import make_writable_tree, open_regular_file_nofollow, sha256_file
 
 ProposalStatus = Literal["STAGED", "COMMITTED", "FAILED", "POLICY_DENIED"]
 
@@ -84,19 +83,16 @@ def _sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def _atomic_copy_verified(src: Path, dst: Path, *, expected_sha256: str) -> tuple[str, int]:
-    """Open src with O_NOFOLLOW, verify SHA-256 while copying to temp file, fsync, and os.replace."""
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    tmp_dst = dst.parent / f".{dst.name}.{uuid.uuid4().hex}.tmp"
+def _stage_verified_copy(src: Path, dst_dir: Path, dst_name: str, *, expected_sha256: str) -> tuple[Path, str, int]:
+    """Open src with O_NOFOLLOW, verify SHA-256 while copying to a temp file, and fsync."""
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    tmp_dst = dst_dir / f".{dst_name}.{uuid.uuid4().hex}.tmp"
     hasher = hashlib.sha256()
     total_bytes = 0
     fd = open_regular_file_nofollow(src)
     try:
         with os.fdopen(fd, "rb") as src_fh, open(tmp_dst, "wb") as dst_fh:
-            while True:
-                chunk = src_fh.read(_HASH_CHUNK_BYTES)
-                if not chunk:
-                    break
+            while chunk := src_fh.read(_HASH_CHUNK_BYTES):
                 hasher.update(chunk)
                 dst_fh.write(chunk)
                 total_bytes += len(chunk)
@@ -107,8 +103,7 @@ def _atomic_copy_verified(src: Path, dst: Path, *, expected_sha256: str) -> tupl
             raise ValueError(
                 f"SHA-256 verification failed during commit: expected {expected_sha256}, got {actual_sha}"
             )
-        os.replace(tmp_dst, dst)
-        return actual_sha, total_bytes
+        return tmp_dst, actual_sha, total_bytes
     except Exception:
         if tmp_dst.exists():
             try:
@@ -230,7 +225,7 @@ class SandboxEngine:
                 con.close()
 
     def _is_execution_allowed(self, caps: SandboxCapabilities, pre_approved: bool) -> bool:
-        """Capability-driven policy check (never branches on backend name)."""
+        """Check whether observed capabilities or explicit approval allow running code."""
         return caps.untrusted_code_safe or self._trust_generated_code or pre_approved
 
     def _safe_cleanup(self, job_dir: Path) -> None:
@@ -307,6 +302,54 @@ class SandboxEngine:
             finally:
                 con.close()
 
+    def _finalize_failure(
+        self,
+        *,
+        proposal_id: str,
+        status: ProposalStatus,
+        caller_type: CallerType,
+        input_path: Path,
+        input_sha: str,
+        parent_snapshot_id: str | None,
+        code: str,
+        code_sha: str,
+        failure: ExecFailure,
+        caps: SandboxCapabilities,
+        pre_approved: bool,
+        duration_seconds: float,
+        peak_memory_bytes: int | None,
+    ) -> ProposalResult:
+        self._record_proposal(
+            proposal_id=proposal_id,
+            status=status,
+            caller_type=caller_type,
+            input_path=input_path,
+            input_sha256=input_sha,
+            parent_snapshot_id=parent_snapshot_id,
+            code=code,
+            code_sha256=code_sha,
+            staged_job_dir=None,
+            staged_path=None,
+            staged_sha256=None,
+            staged_size_bytes=None,
+            diff_report_json=None,
+            failure=failure,
+            caps=caps,
+            pre_approved=pre_approved,
+            duration_seconds=duration_seconds,
+            peak_memory_bytes=peak_memory_bytes,
+        )
+        return ProposalResult(
+            proposal_id=proposal_id,
+            status=status,
+            caller_type=caller_type,
+            backend_name=caps.backend_name,
+            capabilities=caps,
+            exec_failure=failure,
+            input_sha256=input_sha,
+            code_sha256=code_sha,
+        )
+
     def propose(
         self,
         code: str,
@@ -328,41 +371,28 @@ class SandboxEngine:
         input_sha = sha256_file(input_path)
         code_sha = _sha256_text(code)
 
-        # 1. Capability-driven policy gate (no branching on backend name)
+        if parent_snapshot_id is not None and self.get_snapshot(parent_snapshot_id) is None:
+            raise KeyError(f"Parent snapshot not found: {parent_snapshot_id}")
+
+        # 1. Capability-driven policy gate
         if not self._is_execution_allowed(caps, pre_approved):
             raw = RawOutcome(host_error="POLICY_DENIED")
             err_type, err_msg = classify(raw, active_limits)
             assert err_type is not None
-            failure = ExecFailure.from_classification(raw, err_type, err_msg)
-            self._record_proposal(
+            return self._finalize_failure(
                 proposal_id=proposal_id,
                 status="POLICY_DENIED",
                 caller_type=caller_type,
                 input_path=input_path,
-                input_sha256=input_sha,
+                input_sha=input_sha,
                 parent_snapshot_id=parent_snapshot_id,
                 code=code,
-                code_sha256=code_sha,
-                staged_job_dir=None,
-                staged_path=None,
-                staged_sha256=None,
-                staged_size_bytes=None,
-                diff_report_json=None,
-                failure=failure,
+                code_sha=code_sha,
+                failure=ExecFailure.from_classification(raw, err_type, err_msg),
                 caps=caps,
                 pre_approved=pre_approved,
                 duration_seconds=0.0,
                 peak_memory_bytes=None,
-            )
-            return ProposalResult(
-                proposal_id=proposal_id,
-                status="POLICY_DENIED",
-                caller_type=caller_type,
-                backend_name=caps.backend_name,
-                capabilities=caps,
-                exec_failure=failure,
-                input_sha256=input_sha,
-                code_sha256=code_sha,
             )
 
         # 2. Host-side AST safety guard
@@ -382,36 +412,20 @@ class SandboxEngine:
                     )
                 err_type, err_msg = classify(raw, active_limits)
                 assert err_type is not None
-                failure = ExecFailure.from_classification(raw, err_type, err_msg)
-                self._record_proposal(
+                return self._finalize_failure(
                     proposal_id=proposal_id,
                     status="FAILED",
                     caller_type=caller_type,
                     input_path=input_path,
-                    input_sha256=input_sha,
+                    input_sha=input_sha,
                     parent_snapshot_id=parent_snapshot_id,
                     code=code,
-                    code_sha256=code_sha,
-                    staged_job_dir=None,
-                    staged_path=None,
-                    staged_sha256=None,
-                    staged_size_bytes=None,
-                    diff_report_json=None,
-                    failure=failure,
+                    code_sha=code_sha,
+                    failure=ExecFailure.from_classification(raw, err_type, err_msg),
                     caps=caps,
                     pre_approved=pre_approved,
                     duration_seconds=0.0,
                     peak_memory_bytes=None,
-                )
-                return ProposalResult(
-                    proposal_id=proposal_id,
-                    status="FAILED",
-                    caller_type=caller_type,
-                    backend_name=caps.backend_name,
-                    capabilities=caps,
-                    exec_failure=failure,
-                    input_sha256=input_sha,
-                    code_sha256=code_sha,
                 )
 
         # 3. Execute in staging directory
@@ -425,47 +439,55 @@ class SandboxEngine:
         )
         err_type, err_msg = classify(raw, active_limits)
         if err_type is not None:
-            failure = ExecFailure.from_classification(raw, err_type, err_msg)
             self._safe_cleanup(job_dir)
-            self._record_proposal(
+            return self._finalize_failure(
                 proposal_id=proposal_id,
                 status="FAILED",
                 caller_type=caller_type,
                 input_path=input_path,
-                input_sha256=input_sha,
+                input_sha=input_sha,
                 parent_snapshot_id=parent_snapshot_id,
                 code=code,
-                code_sha256=code_sha,
-                staged_job_dir=None,
-                staged_path=None,
-                staged_sha256=None,
-                staged_size_bytes=None,
-                diff_report_json=None,
-                failure=failure,
+                code_sha=code_sha,
+                failure=ExecFailure.from_classification(raw, err_type, err_msg),
                 caps=caps,
                 pre_approved=pre_approved,
                 duration_seconds=raw.duration_seconds,
                 peak_memory_bytes=raw.peak_memory_bytes,
             )
-            return ProposalResult(
-                proposal_id=proposal_id,
-                status="FAILED",
-                caller_type=caller_type,
-                backend_name=caps.backend_name,
-                capabilities=caps,
-                exec_failure=failure,
-                input_sha256=input_sha,
-                code_sha256=code_sha,
-            )
 
         assert raw.out_path is not None and raw.out_sha256 is not None
         staged_out = Path(raw.out_path)
-        diff_report = diff_parquet(
-            input_path,
-            staged_out,
-            key_columns=key_columns,
-            dtype_expectations=dtype_expectations,
-        )
+        limit_mb = max(1, active_limits.memory_limit_bytes // (1024 * 1024))
+        diff_mem_mb = min(256, max(64, limit_mb // 4))
+        try:
+            diff_report = diff_parquet(
+                input_path,
+                staged_out,
+                key_columns=key_columns,
+                memory_limit=f"{diff_mem_mb}MB",
+                dtype_expectations=dtype_expectations,
+            )
+        except Exception as exc:
+            self._safe_cleanup(job_dir)
+            diff_raw = RawOutcome(host_error=f"DIFF_ENGINE_FAILED: {exc}", duration_seconds=raw.duration_seconds)
+            diff_err_type, diff_err_msg = classify(diff_raw, active_limits)
+            assert diff_err_type is not None
+            return self._finalize_failure(
+                proposal_id=proposal_id,
+                status="FAILED",
+                caller_type=caller_type,
+                input_path=input_path,
+                input_sha=input_sha,
+                parent_snapshot_id=parent_snapshot_id,
+                code=code,
+                code_sha=code_sha,
+                failure=ExecFailure.from_classification(diff_raw, diff_err_type, diff_err_msg),
+                caps=caps,
+                pre_approved=pre_approved,
+                duration_seconds=raw.duration_seconds,
+                peak_memory_bytes=raw.peak_memory_bytes,
+            )
 
         exec_success = ExecSuccess(
             output_path=raw.out_path,
@@ -518,71 +540,102 @@ class SandboxEngine:
         expected_sha256: str | None = None,
     ) -> CommitResult:
         """Pure, SHA-256-verified atomic promotion of a staged proposal to a canonical snapshot."""
-        with self._db_lock:
-            con = self._connect()
-            try:
-                con.execute("BEGIN IMMEDIATE")
-                row = con.execute(
-                    "SELECT * FROM proposals WHERE proposal_id = ?",
-                    (proposal_id,),
-                ).fetchone()
-                if row is None:
-                    raise KeyError(f"Proposal not found: {proposal_id}")
-                if row["status"] != "STAGED":
-                    raise ValueError(
-                        f"Proposal {proposal_id} cannot be committed from status '{row['status']}'"
+        # Validate status and perform copy+fsync outside the SQLite write lock.
+        row = self.get_proposal(proposal_id)
+        if row is None:
+            raise KeyError(f"Proposal not found: {proposal_id}")
+        if row["status"] != "STAGED":
+            raise ValueError(
+                f"Proposal {proposal_id} cannot be committed from status '{row['status']}'"
+            )
+
+        recorded_sha = str(row["staged_sha256"])
+        if expected_sha256 is not None and expected_sha256 != recorded_sha:
+            raise ValueError(
+                f"Caller expected_sha256 {expected_sha256} does not match staged SHA-256 {recorded_sha}"
+            )
+
+        staged_path = Path(str(row["staged_path"]))
+        tmp_dst, verified_sha, size_bytes = _stage_verified_copy(
+            staged_path,
+            self._snapshots_root,
+            proposal_id,
+            expected_sha256=recorded_sha,
+        )
+
+        replaced_target: Path | None = None
+        try:
+            with self._db_lock:
+                con = self._connect()
+                try:
+                    con.execute("BEGIN IMMEDIATE")
+                    fresh = con.execute(
+                        "SELECT status, staged_sha256, parent_snapshot_id, staged_job_dir FROM proposals WHERE proposal_id = ?",
+                        (proposal_id,),
+                    ).fetchone()
+                    if fresh is None:
+                        raise KeyError(f"Proposal not found: {proposal_id}")
+                    if fresh["status"] != "STAGED":
+                        raise ValueError(
+                            f"Proposal {proposal_id} cannot be committed from status '{fresh['status']}'"
+                        )
+                    if str(fresh["staged_sha256"]) != verified_sha:
+                        raise ValueError("Staged SHA-256 changed concurrently during commit")
+
+                    next_step_row = con.execute(
+                        "SELECT COALESCE(MAX(step_index), 0) + 1 AS next_step FROM snapshots"
+                    ).fetchone()
+                    step_index = int(next_step_row["next_step"])
+                    snapshot_id = f"step_{step_index}"
+                    target_path = self._snapshots_root / f"{snapshot_id}.parquet"
+
+                    os.replace(tmp_dst, target_path)
+                    replaced_target = target_path
+
+                    now_iso = _utc_now_iso()
+                    con.execute(
+                        """
+                        INSERT INTO snapshots (
+                            snapshot_id, step_index, proposal_id, parent_snapshot_id,
+                            path, sha256, size_bytes, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            snapshot_id,
+                            step_index,
+                            proposal_id,
+                            fresh["parent_snapshot_id"],
+                            str(target_path),
+                            verified_sha,
+                            size_bytes,
+                            now_iso,
+                        ),
                     )
-
-                recorded_sha = str(row["staged_sha256"])
-                if expected_sha256 is not None and expected_sha256 != recorded_sha:
-                    raise ValueError(
-                        f"Caller expected_sha256 {expected_sha256} does not match staged SHA-256 {recorded_sha}"
+                    con.execute(
+                        "UPDATE proposals SET status = 'COMMITTED', committed_at = ? WHERE proposal_id = ?",
+                        (now_iso, proposal_id),
                     )
-
-                staged_path = Path(str(row["staged_path"]))
-                next_step_row = con.execute(
-                    "SELECT COALESCE(MAX(step_index), 0) + 1 AS next_step FROM snapshots"
-                ).fetchone()
-                step_index = int(next_step_row["next_step"])
-                snapshot_id = f"step_{step_index}"
-                target_path = self._snapshots_root / f"{snapshot_id}.parquet"
-
-                verified_sha, size_bytes = _atomic_copy_verified(
-                    staged_path,
-                    target_path,
-                    expected_sha256=recorded_sha,
-                )
-
-                now_iso = _utc_now_iso()
-                con.execute(
-                    """
-                    INSERT INTO snapshots (
-                        snapshot_id, step_index, proposal_id, parent_snapshot_id,
-                        path, sha256, size_bytes, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        snapshot_id,
-                        step_index,
-                        proposal_id,
-                        row["parent_snapshot_id"],
-                        str(target_path),
-                        verified_sha,
-                        size_bytes,
-                        now_iso,
-                    ),
-                )
-                con.execute(
-                    "UPDATE proposals SET status = 'COMMITTED', committed_at = ? WHERE proposal_id = ?",
-                    (now_iso, proposal_id),
-                )
-                con.commit()
-                staged_job_dir = row["staged_job_dir"]
-            except Exception:
-                con.rollback()
-                raise
-            finally:
-                con.close()
+                    con.commit()
+                    staged_job_dir = fresh["staged_job_dir"]
+                except Exception:
+                    try:
+                        con.rollback()
+                    except Exception:
+                        pass
+                    if replaced_target is not None and replaced_target.exists():
+                        try:
+                            replaced_target.unlink()
+                        except OSError:
+                            pass
+                    raise
+                finally:
+                    con.close()
+        finally:
+            if tmp_dst.exists():
+                try:
+                    tmp_dst.unlink()
+                except OSError:
+                    pass
 
         if staged_job_dir:
             self._safe_cleanup(Path(str(staged_job_dir)))

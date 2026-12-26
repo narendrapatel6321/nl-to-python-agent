@@ -18,43 +18,6 @@ ALLOWED_TOP_LEVEL_IMPORTS: frozenset[str] = frozenset(
     }
 )
 
-BLOCKED_IMPORTS: frozenset[str] = frozenset(
-    {
-        "os",
-        "sys",
-        "subprocess",
-        "socket",
-        "pathlib",
-        "shutil",
-        "io",
-        "urllib",
-        "http",
-        "requests",
-        "httpx",
-        "ctypes",
-        "multiprocessing",
-        "threading",
-        "pickle",
-        "marshal",
-        "importlib",
-        "builtins",
-        "inspect",
-        "signal",
-        "tempfile",
-        "glob",
-        "fcntl",
-        "resource",
-        "pty",
-        "codecs",
-        "runpy",
-        "code",
-        "codeop",
-        "gc",
-        "posix",
-        "nt",
-    }
-)
-
 BLOCKED_CALL_NAMES: frozenset[str] = frozenset(
     {
         "open",
@@ -70,14 +33,18 @@ BLOCKED_CALL_NAMES: frozenset[str] = frozenset(
         "getattr",
         "setattr",
         "delattr",
+        "type",
         "__builtins__",
     }
 )
 
 BLOCKED_ATTR_NAMES: frozenset[str] = frozenset(
     {
+        # Reflection, frame inspection, and code execution
         "__import__",
         "__builtins__",
+        "__class__",
+        "__dict__",
         "__subclasses__",
         "__bases__",
         "__mro__",
@@ -89,12 +56,61 @@ BLOCKED_ATTR_NAMES: frozenset[str] = frozenset(
         "__reduce_ex__",
         "__loader__",
         "__spec__",
+        "gi_frame",
+        "cr_frame",
+        "ag_frame",
+        "f_globals",
+        "f_builtins",
+        "f_locals",
+        "f_back",
         "eval",
         "exec",
+        "query",
         "system",
         "popen",
+        # Filesystem I/O and deserialization via allowlisted libraries
         "read_pickle",
         "to_pickle",
+        "read_csv",
+        "read_parquet",
+        "read_json",
+        "read_excel",
+        "read_sql",
+        "read_sql_query",
+        "read_sql_table",
+        "read_feather",
+        "read_hdf",
+        "read_fwf",
+        "read_html",
+        "read_xml",
+        "read_orc",
+        "read_stata",
+        "read_sas",
+        "read_spss",
+        "to_csv",
+        "to_parquet",
+        "to_json",
+        "to_excel",
+        "to_sql",
+        "to_feather",
+        "to_hdf",
+        "to_html",
+        "to_xml",
+        "to_orc",
+        "to_stata",
+        "savefig",
+        "loadmat",
+        "savemat",
+        "savetxt",
+        "loadtxt",
+        "genfromtxt",
+        "load",
+        "save",
+        "savez",
+        "savez_compressed",
+        "memmap",
+        "fromfile",
+        "tofile",
     }
 )
 
@@ -161,20 +177,12 @@ class _ASTGuardVisitor(ast.NodeVisitor):
         top_level = full_name.split(".", 1)[0]
         if top_level in self._allowed_imports:
             return
-        if top_level in BLOCKED_IMPORTS:
-            self._add(
-                "import",
-                full_name,
-                f"Blocked import '{full_name}' is disallowed",
-                node,
-            )
-        else:
-            self._add(
-                "import",
-                full_name,
-                f"Import '{full_name}' is not in the allowlist ({', '.join(sorted(self._allowed_imports))})",
-                node,
-            )
+        self._add(
+            "import",
+            full_name,
+            f"Import '{full_name}' is not in the allowlist ({', '.join(sorted(self._allowed_imports))})",
+            node,
+        )
 
     def visit_Import(self, node: ast.Import) -> None:
         for alias in node.names:
@@ -226,8 +234,8 @@ class _ASTGuardVisitor(ast.NodeVisitor):
         self.generic_visit(node)
 
     def visit_Name(self, node: ast.Name) -> None:
-        if node.id in BLOCKED_CALL_NAMES:
-            # Avoid duplicate violation when already recorded directly by visit_Call
+        # Only flag loads so harmless local targets like `open = False` or `input = 1` pass.
+        if node.id in BLOCKED_CALL_NAMES and isinstance(node.ctx, ast.Load):
             already_recorded = any(
                 v.kind == "call"
                 and v.symbol == node.id

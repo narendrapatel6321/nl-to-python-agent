@@ -1,4 +1,4 @@
-"""Host-verified contracts, exact 14-step error classification, and sandbox protocol."""
+"""Host-verified execution contracts, error classification, and sandbox protocol."""
 
 from __future__ import annotations
 
@@ -63,12 +63,12 @@ MAX_RETRIES_BY_CLASS: dict[RetryClass, int] = {
 }
 
 _DISALLOWED_STDERR_RE = re.compile(
-    r"(?:\bDISALLOWED_OPERATION\b|\bDisallowedOperation\w*\b|\bblocked import\b|"
-    r"\bdisallowed operation\b|\bdisallowed call\b|\bforbidden import\b)",
-    re.IGNORECASE,
+    r"^DISALLOWED_OPERATION:\s",
+    re.MULTILINE,
 )
 _SYNTAX_ERROR_STDERR_RE = re.compile(
-    r"\b(?:SyntaxError|IndentationError|TabError)\b"
+    r"^(?:SyntaxError|IndentationError|TabError):",
+    re.MULTILINE,
 )
 _ADDR_RE = re.compile(r"0x[0-9a-fA-F]+")
 _LINE_NO_RE = re.compile(r"\bline\s+\d+\b", re.IGNORECASE)
@@ -141,23 +141,7 @@ def classify(
     raw: RawOutcome,
     limits: ExecutionLimits | None = None,
 ) -> tuple[ErrorTaxonomy | None, str]:
-    """Classify a RawOutcome using the exact 14-step precedence order.
-
-    1.  host_error == "POLICY_DENIED" -> POLICY_DENIED (TERMINAL)
-    2.  host_error is not None -> INFRA_SANDBOX_ERROR (INFRA, max 2)
-    3.  cancelled -> CANCELLED (TERMINAL)
-    4.  timed_out -> TIMEOUT (SEMANTIC, max 3)
-    5.  watchdog_tripped -> OOM (SEMANTIC, max 3)
-    6.  term_signal == 9 or exit_code == 137 -> INFRA_SANDBOX_ERROR (INFRA)
-    7.  exit_code != 0 + blocked import/disallowed op -> DISALLOWED_OPERATION (SEMANTIC)
-    8.  exit_code != 0 + Python SyntaxError -> SYNTAX_ERROR (SEMANTIC)
-    9.  exit_code != 0 -> RUNTIME_EXCEPTION (SEMANTIC)
-    10. out_is_symlink_or_special -> OUTPUT_INVALID_PARQUET (SEMANTIC)
-    11. not out_exists or out_size_bytes == 0 -> OUTPUT_MISSING (SEMANTIC)
-    12. out_size_bytes > limits.max_output_bytes -> OUTPUT_TOO_LARGE (SEMANTIC)
-    13. Host Parquet footer check fails -> OUTPUT_INVALID_PARQUET (SEMANTIC)
-    14. Otherwise -> (None, "") (ExecSuccess)
-    """
+    """Classify a RawOutcome into an ErrorTaxonomy entry or (None, "") on success."""
     active_limits = limits if limits is not None else ExecutionLimits()
 
     # 1. host_error == "POLICY_DENIED"
@@ -345,7 +329,7 @@ class SandboxBackend(Protocol):
 
     @property
     def name(self) -> str:
-        """Human-readable backend identifier (never used for security branching)."""
+        """Human-readable backend identifier for logs and reporting."""
         ...
 
     def probe(self) -> SandboxCapabilities:

@@ -10,7 +10,7 @@ from typing import Any
 import duckdb
 from pydantic import BaseModel, ConfigDict, Field
 
-from core.profiler import open_regular_file_nofollow
+from core.fs_utils import dtype_matches, open_regular_file_nofollow
 
 
 def _quote_ident(name: str) -> str:
@@ -88,9 +88,9 @@ def _check_dtype_assertion(
     expected = expectations[column].strip().upper()
     if after_dtype is None:
         return False, f"Column '{column}' missing after transform (expected {expected})"
-    actual = after_dtype.strip().upper()
-    if actual == expected or expected in actual:
+    if dtype_matches(expected, after_dtype):
         return True, None
+    actual = after_dtype.strip().upper()
     return False, f"Column '{column}' dtype '{actual}' does not match expected '{expected}'"
 
 
@@ -157,29 +157,42 @@ def diff_parquet(
         if use_keys:
             assert key_columns is not None
             key_list = list(key_columns)
+            part_cols = ", ".join(_quote_ident(k) for k in key_list)
+            # Pair duplicate keys deterministically via input row order to prevent fanout.
             con.execute(
-                f"CREATE TEMP VIEW _before AS SELECT * FROM read_parquet({before_lit})"
+                f"CREATE TEMP VIEW _before_raw AS "
+                f"SELECT row_number() OVER () AS _orig_rn, * FROM read_parquet({before_lit})"
             )
             con.execute(
-                f"CREATE TEMP VIEW _after AS SELECT * FROM read_parquet({after_lit})"
+                f"CREATE TEMP VIEW _after_raw AS "
+                f"SELECT row_number() OVER () AS _orig_rn, * FROM read_parquet({after_lit})"
+            )
+            con.execute(
+                f"CREATE TEMP VIEW _before_m AS "
+                f"SELECT 1 AS _b_present, "
+                f"row_number() OVER (PARTITION BY {part_cols} ORDER BY _orig_rn) AS _dup_rn, "
+                f"* EXCLUDE (_orig_rn) FROM _before_raw"
+            )
+            con.execute(
+                f"CREATE TEMP VIEW _after_m AS "
+                f"SELECT 1 AS _a_present, "
+                f"row_number() OVER (PARTITION BY {part_cols} ORDER BY _orig_rn) AS _dup_rn, "
+                f"* EXCLUDE (_orig_rn) FROM _after_raw"
             )
             join_cond = " AND ".join(
-                f"b.{_quote_ident(k)} IS NOT DISTINCT FROM a.{_quote_ident(k)}"
-                for k in key_list
+                [
+                    *(
+                        f"b.{_quote_ident(k)} IS NOT DISTINCT FROM a.{_quote_ident(k)}"
+                        for k in key_list
+                    ),
+                    "b._dup_rn = a._dup_rn",
+                ]
             )
             key_expr = " || '|' || ".join(
                 f"COALESCE(CAST(COALESCE(b.{_quote_ident(k)}, a.{_quote_ident(k)}) AS VARCHAR), '<NULL>')"
                 for k in key_list
             )
-            b_presence = f"b.{_quote_ident(key_list[0])} IS NOT NULL"
-            a_presence = f"a.{_quote_ident(key_list[0])} IS NOT NULL"
-            # Disambiguate when key itself could be null by using row marker
-            con.execute(
-                f"CREATE TEMP VIEW _before_m AS SELECT 1 AS _b_present, * FROM _before"
-            )
-            con.execute(
-                f"CREATE TEMP VIEW _after_m AS SELECT 1 AS _a_present, * FROM _after"
-            )
+            sort_expr = "_row_key"
             b_presence = "b._b_present IS NOT NULL"
             a_presence = "a._a_present IS NOT NULL"
             from_clause = f"_before_m b FULL OUTER JOIN _after_m a ON {join_cond}"
@@ -194,6 +207,7 @@ def diff_parquet(
                 f"SELECT 1 AS _a_present, row_number() OVER () AS _rn, * FROM read_parquet({after_lit})"
             )
             key_expr = "CAST(COALESCE(b._rn, a._rn) AS VARCHAR)"
+            sort_expr = "COALESCE(b._rn, a._rn)"
             b_presence = "b._b_present IS NOT NULL"
             a_presence = "a._a_present IS NOT NULL"
             from_clause = "_before_m b FULL OUTER JOIN _after_m a ON b._rn = a._rn"
@@ -310,7 +324,7 @@ def diff_parquet(
         worst_samples: list[DiffSampleRow] = []
         if common_columns and matched_rows > 0 and max_sample_diffs > 0:
             diff_terms: list[str] = []
-            select_cols: list[str] = [f"{key_expr} AS _row_key"]
+            select_cols: list[str] = [f"{key_expr} AS _row_key", f"{sort_expr} AS _sort_key"]
             for idx, c in enumerate(common_columns):
                 qc = _quote_ident(c)
                 if before_schema[c] != after_schema[c]:
@@ -319,17 +333,17 @@ def diff_parquet(
                 else:
                     b_expr = f"b.{qc}"
                     a_expr = f"a.{qc}"
-                diff_terms.append(
-                    f"(CASE WHEN {b_expr} IS DISTINCT FROM {a_expr} THEN 1 ELSE 0 END)"
-                )
+                is_diff = f"({b_expr} IS DISTINCT FROM {a_expr})"
+                diff_terms.append(f"(CASE WHEN {is_diff} THEN 1 ELSE 0 END)")
                 select_cols.append(f"CAST(b.{qc} AS VARCHAR) AS _b_{idx}")
                 select_cols.append(f"CAST(a.{qc} AS VARCHAR) AS _a_{idx}")
+                select_cols.append(f"{is_diff} AS _d_{idx}")
             changed_sum_expr = " + ".join(diff_terms)
             sample_sql = f"""
                 SELECT {changed_sum_expr} AS _diff_count, {', '.join(select_cols)}
                 FROM {from_clause}
                 WHERE {b_presence} AND {a_presence} AND ({changed_sum_expr}) > 0
-                ORDER BY _diff_count DESC, _row_key ASC
+                ORDER BY _diff_count DESC, _sort_key ASC
                 LIMIT {int(max_sample_diffs)}
             """
             for row in con.execute(sample_sql).fetchall():
@@ -339,9 +353,9 @@ def diff_parquet(
                 after_vals: dict[str, str | None] = {}
                 changed_cols_row: list[str] = []
                 for idx, c in enumerate(common_columns):
-                    b_val = _safe_str(row[2 + idx * 2])
-                    a_val = _safe_str(row[3 + idx * 2])
-                    if b_val != a_val:
+                    b_val = _safe_str(row[3 + idx * 3])
+                    a_val = _safe_str(row[4 + idx * 3])
+                    if bool(row[5 + idx * 3]):
                         changed_cols_row.append(c)
                         before_vals[c] = b_val
                         after_vals[c] = a_val

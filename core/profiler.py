@@ -2,16 +2,15 @@
 
 from __future__ import annotations
 
-import errno
 import os
-import stat
 from collections import Counter
 from pathlib import Path
 from typing import Any
 
-import pyarrow as pa
 import pyarrow.parquet as pq
 from pydantic import BaseModel, ConfigDict, Field
+
+from core.fs_utils import PARQUET_MAGIC, open_regular_file_nofollow
 
 DEFAULT_STRING_SENTINELS: frozenset[str] = frozenset(
     {
@@ -33,7 +32,6 @@ DEFAULT_STRING_SENTINELS: frozenset[str] = frozenset(
 DEFAULT_NUMERIC_SENTINELS: frozenset[int] = frozenset(
     {-999999, -99999, -9999, -999, 999, 9999, 99999, 999999}
 )
-PARQUET_MAGIC = b"PAR1"
 
 
 class ValueCount(BaseModel):
@@ -82,29 +80,6 @@ class DatasetProfile(BaseModel):
     columns: list[ColumnProfile] = Field(default_factory=list)
     sample_header_delimited: str = ""
     sample_rows_delimited: list[str] = Field(default_factory=list)
-
-
-def open_regular_file_nofollow(path: Path) -> int:
-    """Open an existing regular file with O_NOFOLLOW; reject symlinks and special files."""
-    flags = os.O_RDONLY
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
-    if hasattr(os, "O_NONBLOCK"):
-        flags |= os.O_NONBLOCK
-    try:
-        fd = os.open(path, flags)
-    except OSError as exc:
-        if exc.errno == errno.ELOOP:
-            raise ValueError(f"Refusing to open symlink: {path}") from exc
-        raise
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise ValueError(f"Path is not a regular file: {path}")
-        return fd
-    except Exception:
-        os.close(fd)
-        raise
 
 
 def mask_value_shape(value: str, *, max_length: int = 80) -> str:
@@ -184,9 +159,35 @@ def profile_parquet(
     """Profile a Parquet file strictly on the host using PyArrow streaming batches."""
     file_path = Path(path)
     fd = open_regular_file_nofollow(file_path)
-    os.close(fd)
+    with os.fdopen(fd, "rb") as handle:
+        return _profile_parquet_handle(
+            handle,
+            file_path,
+            top_k=top_k,
+            top_shapes=top_shapes,
+            sample_rows=sample_rows,
+            delimiter=delimiter,
+            batch_size=batch_size,
+            max_unique_tracked=max_unique_tracked,
+            string_sentinels=string_sentinels,
+            numeric_sentinels=numeric_sentinels,
+        )
 
-    parquet_file = pq.ParquetFile(file_path)
+
+def _profile_parquet_handle(
+    handle: Any,
+    file_path: Path,
+    *,
+    top_k: int,
+    top_shapes: int,
+    sample_rows: int,
+    delimiter: str,
+    batch_size: int,
+    max_unique_tracked: int,
+    string_sentinels: frozenset[str],
+    numeric_sentinels: frozenset[int],
+) -> DatasetProfile:
+    parquet_file = pq.ParquetFile(handle)
     schema = parquet_file.schema_arrow
     col_names = list(schema.names)
     col_types = [str(schema.field(i).type) for i in range(len(col_names))]
@@ -218,10 +219,7 @@ def profile_parquet(
             for v in col_values:
                 if v is None:
                     continue
-                if isinstance(v, (dict, list, bytes, bytearray)):
-                    key = _stringify_value(v)
-                else:
-                    key = _stringify_value(v)
+                key = _stringify_value(v)
 
                 if key in val_counter or len(val_counter) < max_unique_tracked:
                     val_counter[key] += 1
@@ -229,21 +227,10 @@ def profile_parquet(
                 if _is_sentinel_value(v, string_sentinels, numeric_sentinels):
                     sent_counter[key] += 1
 
-                if isinstance(v, str) or (
-                    not isinstance(v, bool)
-                    and not isinstance(v, (dict, list, bytes, bytearray))
-                    and pa.types.is_string(schema.field(i).type)
-                ):
-                    shape = mask_value_shape(str(v))
-                    if shape in shp_counter or len(shp_counter) < max_unique_tracked:
-                        shp_counter[shape] += 1
-                        shp_example.setdefault(shape, shape)
-                else:
-                    raw_text = _stringify_value(v)
-                    shape = mask_value_shape(raw_text)
-                    if shape in shp_counter or len(shp_counter) < max_unique_tracked:
-                        shp_counter[shape] += 1
-                        shp_example.setdefault(shape, shape)
+                shape = mask_value_shape(v if isinstance(v, str) else key)
+                if shape in shp_counter or len(shp_counter) < max_unique_tracked:
+                    shp_counter[shape] += 1
+                    shp_example.setdefault(shape, shape)
 
         if len(samples) < sample_rows and batch_len > 0:
             needed = min(sample_rows - len(samples), batch_len)

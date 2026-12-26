@@ -42,6 +42,8 @@ class Settings(BaseSettings):
     llm_max_backoff_seconds: float = Field(default=30.0, ge=0)
     llm_timeout_seconds: float = Field(default=60.0, gt=0)
     trust_generated_code: bool = False
+    mcp_allowed_data_root: str | None = None
+    mcp_workspace_dir: str | None = None
 
 
 @lru_cache(maxsize=1)
@@ -98,6 +100,10 @@ class TokenBucket:
 
     def acquire(self, tokens: float = 1.0) -> float:
         """Wait until `tokens` are available; return total seconds slept."""
+        if tokens > self._capacity:
+            raise ValueError(
+                f"Requested tokens ({tokens}) exceed bucket capacity ({self._capacity})"
+            )
         slept = 0.0
         while True:
             with self._lock:
@@ -202,6 +208,9 @@ def _parse_retry_after(headers: Mapping[str, str]) -> float | None:
     return None
 
 
+_RETRY_AFTER_MAX_SECONDS = 120.0
+
+
 def _is_retryable_status(status_code: int) -> bool:
     return status_code == 429 or 500 <= status_code <= 599
 
@@ -260,7 +269,8 @@ class LLMClient:
         jitter = self._rng(0.0, exp_delay * 0.5) if exp_delay > 0 else 0.0
         delay = min(self._settings.llm_max_backoff_seconds, exp_delay + jitter)
         if retry_after is not None:
-            delay = min(self._settings.llm_max_backoff_seconds, max(delay, retry_after))
+            ceiling = max(self._settings.llm_max_backoff_seconds, _RETRY_AFTER_MAX_SECONDS)
+            delay = min(ceiling, max(delay, retry_after))
         return delay
 
     def _call_model_with_retries(
@@ -281,17 +291,27 @@ class LLMClient:
 
         url = self._endpoint_url()
         headers = self._headers()
-        last_error: LLMHTTPError | None = None
+        last_error: LLMClientError | None = None
 
         for attempt in range(self._settings.llm_max_retries + 1):
             self._rpd.consume()
             self._bucket.acquire()
-            status, resp_headers, body = self._transport(
-                url,
-                headers,
-                payload,
-                self._settings.llm_timeout_seconds,
-            )
+            try:
+                status, resp_headers, body = self._transport(
+                    url,
+                    headers,
+                    payload,
+                    self._settings.llm_timeout_seconds,
+                )
+            except (LLMClientError, TimeoutError, urllib.error.URLError, OSError) as exc:
+                last_error = exc if isinstance(exc, LLMClientError) else LLMClientError(f"LLM transport error: {exc}")
+                if attempt >= self._settings.llm_max_retries:
+                    raise last_error
+                delay = self._backoff_delay(attempt, None)
+                if delay > 0:
+                    self._sleep(delay)
+                continue
+
             if 200 <= status < 300:
                 return body
 
@@ -334,6 +354,16 @@ class LLMClient:
         except LLMHTTPError as exc:
             fallback = self._settings.fallback_model
             if fallback and fallback != primary_model and _is_retryable_status(exc.status_code):
+                return self._call_model_with_retries(
+                    fallback,
+                    messages,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                )
+            raise
+        except LLMClientError as exc:
+            fallback = self._settings.fallback_model
+            if fallback and fallback != primary_model and not isinstance(exc, DailyRateLimitExceeded):
                 return self._call_model_with_retries(
                     fallback,
                     messages,

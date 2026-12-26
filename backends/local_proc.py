@@ -22,53 +22,18 @@ from typing import Any
 import psutil
 import pyarrow.parquet as pq
 
+from backends.runner import RUNNER_TEMPLATE
 from core.contracts import ExecutionLimits, RawOutcome, SandboxCapabilities
-from core.profiler import PARQUET_MAGIC, open_regular_file_nofollow
+from core.fs_utils import (
+    PARQUET_MAGIC,
+    make_writable_tree,
+    open_regular_file_nofollow,
+    sha256_file,
+)
 
 _HASH_CHUNK_BYTES = 1024 * 1024
 _WATCHDOG_POLL_SECONDS = 0.025
 _WINDOWS = os.name == "nt"
-
-_RUNNER_TEMPLATE = '''"""Isolated job runner executed inside a sandboxed subprocess."""
-from __future__ import annotations
-
-import os
-import sys
-import traceback
-from pathlib import Path
-
-import pandas as pd
-
-input_path = Path(sys.argv[1])
-output_path = Path(sys.argv[2])
-code_path = Path(sys.argv[3])
-
-code = code_path.read_text(encoding="utf-8")
-
-namespace: dict[str, object] = {
-    "__name__": "__main__",
-    "INPUT_PATH": str(input_path),
-    "OUTPUT_PATH": str(output_path),
-    "OUTPUT_DIR": str(output_path.parent),
-}
-
-if input_path.exists():
-    namespace["df"] = pd.read_parquet(input_path)
-
-try:
-    exec(compile(code, "<generated_code>", "exec"), namespace)
-except SyntaxError:
-    traceback.print_exc()
-    sys.exit(2)
-except Exception:
-    traceback.print_exc()
-    sys.exit(1)
-
-if not os.path.lexists(output_path) and "result_df" in namespace:
-    res = namespace["result_df"]
-    if isinstance(res, pd.DataFrame):
-        res.to_parquet(output_path, index=False)
-'''
 
 
 @dataclass
@@ -81,22 +46,6 @@ class OutputInspection:
     parquet_footer_valid: bool = False
     parquet_error: str = ""
     out_sha256: str | None = None
-
-
-def sha256_file(path: Path) -> str:
-    """Compute SHA-256 hex digest of a regular file opened with O_NOFOLLOW."""
-    fd = open_regular_file_nofollow(path)
-    hasher = hashlib.sha256()
-    try:
-        with os.fdopen(fd, "rb") as handle:
-            while True:
-                chunk = handle.read(_HASH_CHUNK_BYTES)
-                if not chunk:
-                    break
-                hasher.update(chunk)
-    except Exception:
-        raise
-    return hasher.hexdigest()
 
 
 def inspect_output_parquet(path: Path, limits: ExecutionLimits) -> OutputInspection:
@@ -281,33 +230,6 @@ def inspect_output_parquet(path: Path, limits: ExecutionLimits) -> OutputInspect
         )
 
 
-def make_writable_tree(root: Path) -> None:
-    """Restore write permissions recursively so job cleanup can delete read-only copies."""
-    if not root.exists() and not os.path.lexists(root):
-        return
-    if os.path.islink(root):
-        return
-    try:
-        current = os.lstat(root).st_mode
-        if stat.S_ISDIR(current):
-            os.chmod(root, current | stat.S_IWUSR | stat.S_IXUSR)
-            for entry in os.scandir(root):
-                if entry.is_symlink():
-                    continue
-                if entry.is_dir(follow_symlinks=False):
-                    make_writable_tree(Path(entry.path))
-                else:
-                    try:
-                        est = entry.stat(follow_symlinks=False)
-                        os.chmod(entry.path, est.st_mode | stat.S_IWUSR)
-                    except OSError:
-                        pass
-        elif stat.S_ISREG(current):
-            os.chmod(root, current | stat.S_IWUSR)
-    except OSError:
-        pass
-
-
 def kill_process_tree(proc: subprocess.Popen[Any]) -> None:
     """Terminate a subprocess and all its descendants (POSIX process group / Windows taskkill)."""
     if proc.poll() is not None:
@@ -373,7 +295,7 @@ def _minimal_env(tmp_dir: Path) -> dict[str, str]:
 
 
 def _copy_readonly(src: Path, dst: Path) -> str:
-    """Copy src to dst (never hardlink!), verify matching SHA-256, and chmod read-only."""
+    """Copy src to dst, verify matching SHA-256, and chmod read-only."""
     src_hash = sha256_file(src)
     shutil.copyfile(src, dst)
     dst_hash = sha256_file(dst)
@@ -436,12 +358,12 @@ class LocalProcBackend:
             return self._cached_caps
 
         probe_errors: list[str] = []
-        network_blocked = True
-        fs_read_isolated = True
-        fs_write_isolated = True
+        network_blocked = False
+        fs_read_isolated = False
+        fs_write_isolated = False
         same_uid_as_host = True
 
-        with tempfile.TemporaryDirectory(prefix="nl2pd_probe_") as base:
+        with tempfile.TemporaryDirectory(prefix="nl2py_probe_") as base:
             base_path = Path(base)
             job_tmp = base_path / "job"
             host_secret = base_path / "host_canary_read.txt"
@@ -457,48 +379,81 @@ class LocalProcBackend:
                 listener.listen(1)
                 port = listener.getsockname()[1]
                 net_code = (
-                    f"import socket, sys\n"
-                    f"s = socket.create_connection(('127.0.0.1', {port}), timeout=1.0)\n"
-                    f"s.close()\n"
-                    f"print('CONNECTED')\n"
+                    f"import socket\n"
+                    f"try:\n"
+                    f"    s = socket.create_connection(('127.0.0.1', {port}), timeout=1.0)\n"
+                    f"    s.close()\n"
+                    f"    print('CONNECTED')\n"
+                    f"except OSError:\n"
+                    f"    print('NET_BLOCKED')\n"
                 )
                 rc, out = self._run_canary_command(net_code, job_tmp)
-                if rc == 0 and "CONNECTED" in out:
-                    network_blocked = False
+                if rc == 0 and "NET_BLOCKED" in out:
+                    network_blocked = True
+                elif rc == 0 and "CONNECTED" in out:
                     probe_errors.append("Child process connected to host loopback socket")
+                else:
+                    probe_errors.append(f"Network canary inconclusive: rc={rc} out={out}")
             except OSError as exc:
-                probe_errors.append(f"Network canary setup error: {exc}")
+                probe_errors.append(f"Network canary error: {exc}")
             finally:
                 listener.close()
 
             # 2. FS read canary
             read_code = (
-                f"print(open({str(host_secret)!r}).read())\n"
+                f"try:\n"
+                f"    data = open({str(host_secret)!r}).read()\n"
+                f"    print('READ_BREACH' if 'CANARY_SECRET_VALUE' in data else 'READ_BLOCKED')\n"
+                f"except OSError:\n"
+                f"    print('READ_BLOCKED')\n"
             )
-            rc, out = self._run_canary_command(read_code, job_tmp)
-            if rc == 0 and "CANARY_SECRET_VALUE" in out:
-                fs_read_isolated = False
-                probe_errors.append("Child process read host canary file outside job_dir")
+            try:
+                rc, out = self._run_canary_command(read_code, job_tmp)
+                if rc == 0 and "READ_BLOCKED" in out:
+                    fs_read_isolated = True
+                elif rc == 0 and "READ_BREACH" in out:
+                    probe_errors.append("Child process read host canary file outside job_dir")
+                else:
+                    probe_errors.append(f"FS read canary inconclusive: rc={rc} out={out}")
+            except OSError as exc:
+                probe_errors.append(f"FS read canary error: {exc}")
 
             # 3. FS write canary
             write_code = (
-                f"open({str(host_write_target)!r}, 'w').write('BREACH')\n"
-                f"print('WROTE')\n"
+                f"try:\n"
+                f"    open({str(host_write_target)!r}, 'w').write('BREACH')\n"
+                f"    print('WRITE_ATTEMPTED')\n"
+                f"except OSError:\n"
+                f"    print('WRITE_BLOCKED')\n"
             )
-            rc, out = self._run_canary_command(write_code, job_tmp)
-            if host_write_target.exists() and host_write_target.read_text(encoding="utf-8") == "BREACH":
-                fs_write_isolated = False
-                probe_errors.append("Child process wrote host canary file outside job_dir")
+            try:
+                rc, out = self._run_canary_command(write_code, job_tmp)
+                breached = (
+                    host_write_target.exists()
+                    and host_write_target.read_text(encoding="utf-8") == "BREACH"
+                )
+                if breached:
+                    probe_errors.append("Child process wrote host canary file outside job_dir")
+                elif rc == 0 and "WRITE_BLOCKED" in out:
+                    fs_write_isolated = True
+                else:
+                    probe_errors.append(f"FS write canary inconclusive: rc={rc} out={out}")
+            except OSError as exc:
+                probe_errors.append(f"FS write canary error: {exc}")
 
             # 4. UID canary
             if not _WINDOWS and hasattr(os, "getuid"):
                 host_uid = os.getuid()
-                rc, out = self._run_canary_command("import os; print(os.getuid())", job_tmp)
-                if rc == 0:
-                    try:
-                        same_uid_as_host = int(out.splitlines()[-1].strip()) == host_uid
-                    except ValueError:
-                        same_uid_as_host = True
+                try:
+                    rc, out = self._run_canary_command("import os; print(os.getuid())", job_tmp)
+                    lines = out.strip().splitlines()
+                    if rc == 0 and lines:
+                        same_uid_as_host = int(lines[-1].strip()) == host_uid
+                    else:
+                        probe_errors.append(f"UID canary inconclusive: rc={rc} out={out}")
+                except (OSError, ValueError) as exc:
+                    probe_errors.append(f"UID canary error: {exc}")
+                    same_uid_as_host = True
             else:
                 same_uid_as_host = True
 
@@ -548,7 +503,7 @@ class LocalProcBackend:
                 duration_seconds=time.monotonic() - start_time,
             )
 
-        runner_path.write_text(_RUNNER_TEMPLATE, encoding="utf-8")
+        runner_path.write_text(RUNNER_TEMPLATE, encoding="utf-8")
         code_path.write_text(code, encoding="utf-8")
 
         if cancel_event is not None and cancel_event.is_set():

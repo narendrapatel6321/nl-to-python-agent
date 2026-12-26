@@ -13,17 +13,14 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from backends.local_proc import (
-    _RUNNER_TEMPLATE,
-    inspect_output_parquet,
-    make_writable_tree,
-    sha256_file,
-)
+from backends.local_proc import inspect_output_parquet
+from backends.runner import RUNNER_TEMPLATE
 from core.contracts import ExecutionLimits, RawOutcome, SandboxCapabilities
+from core.fs_utils import make_writable_tree, sha256_file
 
-_MANAGED_LABEL_KEY = "nl_to_pandas_agent.managed"
+_MANAGED_LABEL_KEY = "nl_to_python_agent.managed"
 _MANAGED_LABEL_VAL = "true"
-_JOB_LABEL_KEY = "nl_to_pandas_agent.job_id"
+_JOB_LABEL_KEY = "nl_to_python_agent.job_id"
 
 
 class DockerBackend:
@@ -31,7 +28,7 @@ class DockerBackend:
 
     def __init__(
         self,
-        image: str = "python:3.12-slim",
+        image: str = "nl-to-python-agent-sandbox:latest",
         *,
         user: str = "65534:65534",
         docker_bin: str = "docker",
@@ -41,6 +38,7 @@ class DockerBackend:
         self._docker_bin = docker_bin
         self._lock = threading.Lock()
         self._active_containers: dict[str, str] = {}
+        self._cancelled_jobs: set[str] = set()
         self._cached_caps: SandboxCapabilities | None = None
 
     @property
@@ -80,7 +78,7 @@ class DockerBackend:
         limits: ExecutionLimits,
         command: list[str],
     ) -> list[str]:
-        """Construct the hardened `docker create` command (never using `--rm`)."""
+        """Construct the hardened `docker create` command so logs can be inspected before removal."""
         return [
             self._docker_bin,
             "create",
@@ -125,7 +123,7 @@ class DockerBackend:
         limits: ExecutionLimits,
         *,
         timeout: float = 15.0,
-    ) -> tuple[int, str, str, bool]:
+    ) -> tuple[int, str, str, bool, int]:
         job_id = f"probe-{uuid.uuid4().hex[:12]}"
         create_cmd = self.build_create_cmd(
             job_id=job_id,
@@ -145,7 +143,7 @@ class DockerBackend:
                 check=False,
             )
             if create_res.returncode != 0:
-                return create_res.returncode, create_res.stdout, create_res.stderr, False
+                return create_res.returncode, create_res.stdout, create_res.stderr, False, 0
             container_id = create_res.stdout.strip()
             self._run_docker(["start", container_id], timeout=timeout)
             wait_res = self._run_docker(["wait", container_id], timeout=timeout)
@@ -153,11 +151,13 @@ class DockerBackend:
             logs_res = self._run_docker(["logs", container_id], timeout=timeout)
             inspect_res = self._run_docker(["inspect", container_id], timeout=timeout)
             oom_killed = False
+            memory_limit = 0
             if inspect_res.returncode == 0:
                 data = json.loads(inspect_res.stdout)
                 if data and isinstance(data, list):
                     oom_killed = bool(data[0].get("State", {}).get("OOMKilled", False))
-            return exit_code, logs_res.stdout, logs_res.stderr, oom_killed
+                    memory_limit = int(data[0].get("HostConfig", {}).get("Memory", 0) or 0)
+            return exit_code, logs_res.stdout, logs_res.stderr, oom_killed, memory_limit
         finally:
             if container_id:
                 self._remove_container(container_id)
@@ -192,9 +192,10 @@ class DockerBackend:
         fs_read_isolated = False
         fs_write_isolated = False
         same_uid_as_host = True
+        cgroup_verified = False
         limits = ExecutionLimits(timeout_seconds=10.0, memory_limit_bytes=256 * 1024 * 1024)
 
-        with tempfile.TemporaryDirectory(prefix="nl2pd_dkr_probe_") as base:
+        with tempfile.TemporaryDirectory(prefix="nl2py_dkr_probe_") as base:
             base_path = Path(base)
             in_dir = base_path / "in"
             out_dir = base_path / "out"
@@ -205,7 +206,7 @@ class DockerBackend:
 
             # 1. Network canary
             net_code = (
-                "import socket, sys\n"
+                "import socket\n"
                 "try:\n"
                 "    s = socket.create_connection(('1.1.1.1', 53), timeout=1.0)\n"
                 "    s.close()\n"
@@ -213,11 +214,13 @@ class DockerBackend:
                 "except OSError:\n"
                 "    print('NET_BLOCKED')\n"
             )
-            rc, out, err, _ = self._run_ephemeral_command(["python3", "-c", net_code], in_dir, out_dir, limits)
+            rc, out, err, _, mem_limit = self._run_ephemeral_command(["python3", "-c", net_code], in_dir, out_dir, limits)
             if rc == 0 and "NET_BLOCKED" in out:
                 network_blocked = True
             else:
                 probe_errors.append(f"Network canary failed: rc={rc} out={out.strip()} err={err.strip()}")
+            if mem_limit == limits.memory_limit_bytes:
+                cgroup_verified = True
 
             # 2. FS read canary (attempt to read host secret path outside mounts)
             read_code = (
@@ -227,7 +230,7 @@ class DockerBackend:
                 f"except OSError:\n"
                 f"    print('READ_BLOCKED')\n"
             )
-            rc, out, err, _ = self._run_ephemeral_command(["python3", "-c", read_code], in_dir, out_dir, limits)
+            rc, out, err, _, _ = self._run_ephemeral_command(["python3", "-c", read_code], in_dir, out_dir, limits)
             if rc == 0 and "READ_BLOCKED" in out:
                 fs_read_isolated = True
             else:
@@ -243,23 +246,24 @@ class DockerBackend:
                 "        blocked += 1\n"
                 "print('WRITE_BLOCKED' if blocked == 2 else 'WRITE_BREACH')\n"
             )
-            rc, out, err, _ = self._run_ephemeral_command(["python3", "-c", write_code], in_dir, out_dir, limits)
+            rc, out, err, _, _ = self._run_ephemeral_command(["python3", "-c", write_code], in_dir, out_dir, limits)
             if rc == 0 and "WRITE_BLOCKED" in out:
                 fs_write_isolated = True
             else:
                 probe_errors.append(f"FS write canary failed: rc={rc} out={out.strip()} err={err.strip()}")
 
             # 4. UID canary
-            rc, out, err, _ = self._run_ephemeral_command(["python3", "-c", "import os; print(os.getuid())"], in_dir, out_dir, limits)
-            if rc == 0:
+            rc, out, err, _, _ = self._run_ephemeral_command(["python3", "-c", "import os; print(os.getuid())"], in_dir, out_dir, limits)
+            lines = out.strip().splitlines()
+            if rc == 0 and lines:
                 try:
-                    container_uid = int(out.strip().splitlines()[-1])
+                    container_uid = int(lines[-1])
                     host_uid = os.getuid() if hasattr(os, "getuid") else -1
                     same_uid_as_host = container_uid == host_uid
                 except ValueError:
                     probe_errors.append(f"UID canary returned non-integer: {out.strip()}")
             else:
-                probe_errors.append(f"UID canary failed: rc={rc} err={err.strip()}")
+                probe_errors.append(f"UID canary failed: rc={rc} out={out.strip()} err={err.strip()}")
 
         caps = SandboxCapabilities(
             backend_name=self.name,
@@ -267,7 +271,7 @@ class DockerBackend:
             fs_read_isolated=fs_read_isolated,
             fs_write_isolated=fs_write_isolated,
             same_uid_as_host=same_uid_as_host,
-            memory_cap_kind="cgroup",
+            memory_cap_kind="cgroup" if cgroup_verified else "none",
             probe_errors=probe_errors,
         )
         self._cached_caps = caps
@@ -308,7 +312,7 @@ class DockerBackend:
             shutil.copyfile(input_parquet_path, copied_input)
             if sha256_file(copied_input) != src_hash_before:
                 raise RuntimeError("Copied input SHA-256 mismatch")
-            runner_path.write_text(_RUNNER_TEMPLATE, encoding="utf-8")
+            runner_path.write_text(RUNNER_TEMPLATE, encoding="utf-8")
             code_path.write_text(code, encoding="utf-8")
         except Exception as exc:
             return RawOutcome(
@@ -316,7 +320,11 @@ class DockerBackend:
                 duration_seconds=time.monotonic() - start_time,
             )
 
-        if cancel_event is not None and cancel_event.is_set():
+        with self._lock:
+            pre_cancelled = active_job_id in self._cancelled_jobs
+            if pre_cancelled:
+                self._cancelled_jobs.discard(active_job_id)
+        if pre_cancelled or (cancel_event is not None and cancel_event.is_set()):
             return RawOutcome(cancelled=True, duration_seconds=time.monotonic() - start_time)
 
         create_cmd = self.build_create_cmd(
@@ -328,6 +336,7 @@ class DockerBackend:
         )
 
         container_id = ""
+        wait_proc: subprocess.Popen[str] | None = None
         timed_out = False
         cancelled = False
         watchdog_tripped = False
@@ -351,8 +360,16 @@ class DockerBackend:
                 )
             container_id = create_res.stdout.strip()
             with self._lock:
+                if active_job_id in self._cancelled_jobs:
+                    self._cancelled_jobs.discard(active_job_id)
+                    return RawOutcome(cancelled=True, duration_seconds=time.monotonic() - start_time)
                 self._active_containers[active_job_id] = container_id
 
+            if cancel_event is not None and cancel_event.is_set():
+                return RawOutcome(cancelled=True, duration_seconds=time.monotonic() - start_time)
+
+            # Start the execution timeout clock right before starting the container.
+            exec_start = time.monotonic()
             start_res = self._run_docker(["start", container_id], timeout=15.0)
             if start_res.returncode != 0:
                 return RawOutcome(
@@ -360,8 +377,7 @@ class DockerBackend:
                     duration_seconds=time.monotonic() - start_time,
                 )
 
-            # Wait with cancellation polling
-            deadline = start_time + limits.timeout_seconds
+            deadline = exec_start + limits.timeout_seconds
             wait_proc = subprocess.Popen(
                 [self._docker_bin, "wait", container_id],
                 stdout=subprocess.PIPE,
@@ -369,7 +385,9 @@ class DockerBackend:
                 text=True,
             )
             while wait_proc.poll() is None:
-                if cancel_event is not None and cancel_event.is_set():
+                with self._lock:
+                    job_cancelled = active_job_id in self._cancelled_jobs
+                if job_cancelled or (cancel_event is not None and cancel_event.is_set()):
                     cancelled = True
                     self._run_docker(["kill", container_id], timeout=10.0)
                     wait_proc.wait(timeout=5)
@@ -409,10 +427,17 @@ class DockerBackend:
                 duration_seconds=time.monotonic() - start_time,
             )
         finally:
+            if wait_proc is not None and wait_proc.poll() is None:
+                try:
+                    wait_proc.kill()
+                    wait_proc.wait(timeout=2)
+                except OSError:
+                    pass
             if container_id:
                 self._remove_container(container_id)
-                with self._lock:
-                    self._active_containers.pop(active_job_id, None)
+            with self._lock:
+                self._active_containers.pop(active_job_id, None)
+                self._cancelled_jobs.discard(active_job_id)
 
         duration = time.monotonic() - start_time
         try:
@@ -462,9 +487,11 @@ class DockerBackend:
         """Kill a specific running container or all active containers (idempotent)."""
         with self._lock:
             if job_id is not None:
+                self._cancelled_jobs.add(job_id)
                 cid = self._active_containers.get(job_id)
                 targets = [cid] if cid else []
             else:
+                self._cancelled_jobs.update(self._active_containers.keys())
                 targets = list(self._active_containers.values())
         for cid in targets:
             try:
@@ -480,7 +507,7 @@ class DockerBackend:
         shutil.rmtree(job_dir, ignore_errors=True)
 
     def reap_orphans(self) -> int:
-        """Remove any leftover containers labelled as managed by nl-to-pandas-agent."""
+        """Remove any leftover containers labelled as managed by nl-to-python-agent."""
         if not self.docker_available():
             return 0
         res = self._run_docker(
