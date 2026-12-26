@@ -1,9 +1,9 @@
-"""Core contracts, configuration, and static AST safety guard for nl-to-pandas-agent."""
+"""Core contracts, configuration, AST guard, profiler, diff engine, and sandbox engine."""
 
 from core.ast_guard import (
     ALLOWED_TOP_LEVEL_IMPORTS,
+    BLOCKED_ATTR_NAMES,
     BLOCKED_CALL_NAMES,
-    BLOCKED_IMPORTS,
     DisallowedOperationError,
     GuardResult,
     GuardViolation,
@@ -41,15 +41,28 @@ from core.contracts import (
     classify,
     error_signature,
 )
+from core.diff_engine import DiffReport, diff_parquet
+from core.engine import CommitResult, ProposalResult, ReplayVerifyResult, SandboxEngine
+from core.fs_utils import (
+    PARQUET_MAGIC,
+    dtype_matches,
+    make_writable_tree,
+    open_regular_file_nofollow,
+    sha256_file,
+)
+from core.profiler import DatasetProfile, profile_parquet
 
 __all__ = [
     "ALLOWED_TOP_LEVEL_IMPORTS",
+    "BLOCKED_ATTR_NAMES",
     "BLOCKED_CALL_NAMES",
-    "BLOCKED_IMPORTS",
     "CallerType",
     "ClarificationRequired",
+    "CommitResult",
     "DailyRPDCounter",
     "DailyRateLimitExceeded",
+    "DatasetProfile",
+    "DiffReport",
     "DisallowedOperationError",
     "ErrorTaxonomy",
     "ExecFailure",
@@ -66,16 +79,26 @@ __all__ = [
     "MAX_RETRIES_INFRA",
     "MAX_RETRIES_SEMANTIC",
     "MemoryCapKind",
+    "PARQUET_MAGIC",
+    "ProposalResult",
     "RETRY_CLASS",
     "RawOutcome",
+    "ReplayVerifyResult",
     "RetryClass",
     "SandboxBackend",
     "SandboxCapabilities",
+    "SandboxEngine",
     "Settings",
     "TokenBucket",
     "assert_code_safe",
     "check_code",
     "classify",
+    "diff_parquet",
+    "dtype_matches",
     "error_signature",
     "get_settings",
+    "make_writable_tree",
+    "open_regular_file_nofollow",
+    "profile_parquet",
+    "sha256_file",
 ]

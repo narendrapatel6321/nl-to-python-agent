@@ -1,4 +1,4 @@
-"""LangGraph workflow, state schema, nodes, and MCP server for nl-to-pandas-agent."""
+"""LangGraph workflow, state schema, nodes, and MCP server for nl-to-python-agent."""
 
 from src.graph import ask, build_graph, resume
 from src.nodes import PipelineDeps, make_nodes
