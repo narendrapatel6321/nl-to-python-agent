@@ -13,6 +13,8 @@ Running raw `exec()` on LLM-generated Pandas code fails in two expensive ways:
 
 ## Architecture
 
+![Architecture](architecture.svg)
+
 - **Control plane (`core/`, `src/`):** holds API keys, profiles Parquet files on the host (`core/profiler.py`), enforces static AST policy (`core/ast_guard.py`), orchestrates the 5-node LangGraph workflow (`interpret -> confirm -> generate -> guard -> execute`), diffs staged outputs with DuckDB (`core/diff_engine.py`), and promotes snapshots atomically with SHA-256 verification and SQLite WAL (`core/engine.py`).
 - **Execution plane (`backends/`):** receives zero secrets and a read-only copy of the input Parquet file. Backends run canary probes at init to report `SandboxCapabilities` and compute `untrusted_code_safe`:
   - `LocalProcBackend` — subprocess isolation with read-only copy, minimal env, process-group kill, and `psutil` RSS watchdog (`untrusted_code_safe = False`; requires explicit opt-in).
@@ -58,13 +60,28 @@ uv run python -m evals.run_ablation \
   --trust-generated-code
 ```
 
-No live LLM benchmark scores are committed in this repository; run `evals.run_ablation` with your own API key to generate reports under `evals/results/`.
+## Results (`gemini-3.5-flash-lite`)
+
+Evaluated on the **frozen 60-task `test` split** (`--delay 7.5`) after tuning ambiguity handling on the 30-task `dev` split:
+
+| Split | Cases | `pass@1` | 95% Wilson CI | `success@3` | Silent Failure | Mean Latency | Total Tokens |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `dev` *(tuned)* | 30 | **96.7%** (29/30) | — | 96.7% | **3.3%** (1/30) | 4.81s | 77,120 |
+| **`test` *(frozen)*** | **60** | **86.7%** (52/60) | **75.8%–93.1%** | **86.7%** | **6.7%** (4/60) | **5.29s** | **153,810** |
+
+- **By bucket (`test`):** `transform` **95.8%** (23/24) · `ask_clarification` **87.5%** (14/16) · `flag` **75.0%** (15/20).
+- **By difficulty (`test`):** `easy` **95.0%** (19/20) · `medium` **90.0%** (18/20) · `hard` **75.0%** (15/20).
+- **Initial baseline note:** An earlier 12-task `dev` run scored **75.0%** `pass@1` (9/12) with **0/3** `ask_clarification`; adding explicit ambiguity rules and host-grounded slash-date/vague-prompt checks in `src/nodes.py` lifted `ask_clarification` recall to **87.5%** on frozen `test`.
+- **What the 8 `test` failures show:** 3 false-positive clarifications on complex `flag` tasks (`test_fl_07`, `test_fl_19`, `test_fl_20`, `silent=False`), 1 clean circuit-breaker halt (`test_fl_15`, `silent=False`), and 4 true silent failures (`test_tr_03` pivot rows `20 > 8`, `test_fl_10` introduced 27 nulls, and `test_cl_07`/`test_cl_13` subtle ambiguity traps).
+
+Offline unit suite: `140 passed, 1 skipped` (1 skip is the optional live Docker probe).
 
 ## Honest Limits
 
 - `LocalProcBackend` is not an OS sandbox (`untrusted_code_safe = False`; runs as host UID without network/mount namespaces).
 - `DockerBackend` requires a running Docker daemon (not available by default on Google Colab).
 - Static AST checks are defense-in-depth, not isolation; runtime watchdogs and containers enforce CPU/memory bounds.
+- Synthetic 3-table benchmark (`orders`, `events`, `measurements`) does not test multi-table warehouse schema discovery.
 - `evals/` does not bundle precomputed golden outputs; `numeric_tolerances` run only when a caller passes an expected-output `reference_path` to `score_case()`.
 
 ## License
