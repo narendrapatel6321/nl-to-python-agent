@@ -1325,7 +1325,7 @@ wheels = [
 ]
 
 [[package]]
-name = "nl-to-pandas-agent"
+name = "nl-to-python-agent"
 version = "0.1.0"
 source = { virtual = "." }
 dependencies = [
@@ -1357,7 +1357,7 @@ requires-dist = [
     { name = "mcp", extras = ["cli"] },
     { name = "numpy" },
     { name = "pandas" },
-    { name = "psutil", specifier = ">=7.2.2" },
+    { name = "psutil" },
     { name = "pyarrow" },
     { name = "pydantic", specifier = ">=2" },
     { name = "pydantic-settings" },
