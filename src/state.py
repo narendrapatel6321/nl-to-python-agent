@@ -14,7 +14,6 @@ class AgentState(TypedDict, total=False):
     caller_type: CallerType
     query: str
     dataset_path: str
-    snapshot_path: str
     dataset_profile: dict[str, Any]
     intent: dict[str, Any]
     clarification_required: dict[str, Any] | None
@@ -25,11 +24,11 @@ class AgentState(TypedDict, total=False):
     guard_violations: list[dict[str, Any]]
     guard_syntax_error: bool
     proposal_id: str | None
-    staging_job_dir: str | None
     staged_path: str | None
     staged_sha256: str | None
     diff_report: dict[str, Any] | None
     retry_count: int
+    infra_retry_count: int
     max_retries: int
     error_signatures: list[str]
     last_error_type: str | None
@@ -52,7 +51,6 @@ def make_initial_state(
     query: str,
     dataset_path: str,
     caller_type: CallerType = "human",
-    snapshot_path: str | None = None,
     pre_approved: bool = False,
     max_retries: int = MAX_RETRIES_SEMANTIC,
     key_columns: list[str] | None = None,
@@ -64,7 +62,6 @@ def make_initial_state(
         caller_type=caller_type,
         query=query,
         dataset_path=dataset_path,
-        snapshot_path=snapshot_path or dataset_path,
         dataset_profile={},
         intent={},
         clarification_required=None,
@@ -75,11 +72,11 @@ def make_initial_state(
         guard_violations=[],
         guard_syntax_error=False,
         proposal_id=None,
-        staging_job_dir=None,
         staged_path=None,
         staged_sha256=None,
         diff_report=None,
         retry_count=0,
+        infra_retry_count=0,
         max_retries=max_retries,
         error_signatures=[],
         last_error_type=None,

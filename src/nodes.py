@@ -8,13 +8,14 @@ import re
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 from langgraph.types import interrupt
 
 from core.ast_guard import check_code
 from core.config import LLMClient
 from core.contracts import (
+    MAX_RETRIES_INFRA,
     MAX_RETRIES_SEMANTIC,
     RETRY_CLASS,
     ErrorTaxonomy,
@@ -31,7 +32,8 @@ from src.state import AgentState
 InterpretFn = Callable[[AgentState, DatasetProfile], IntentInterpretation]
 GenerateFn = Callable[[AgentState], str | tuple[str, dict[str, int]]]
 
-_CODE_FENCE_RE = re.compile(r"^\s*```(?:python|py)?\s*\n(.*?)\n```\s*$", re.DOTALL | re.IGNORECASE)
+_CODE_FENCE_RE = re.compile(r"```(?:python|py)?\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
+_JSON_FENCE_RE = re.compile(r"```(?:json)?\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
 _SLASH_DATE_SHAPE_RE = re.compile(r"^99/99/9999$")
 _VAGUE_QUERY_TERMS = frozenset(
     {"clean it", "analyze", "analyse", "fix it", "do the thing", "summarize data", "process this"}
@@ -43,10 +45,55 @@ def _utc_now() -> str:
 
 
 def _strip_code_fences(text: str) -> str:
-    match = _CODE_FENCE_RE.match(text)
+    match = _CODE_FENCE_RE.search(text)
     if match:
         return match.group(1).strip() + "\n"
-    return text.strip() + "\n"
+    cleaned = text.strip()
+    return (cleaned + "\n") if cleaned else ""
+
+
+def _extract_json_object(text: str) -> dict[str, Any]:
+    match = _JSON_FENCE_RE.search(text)
+    candidate = match.group(1).strip() if match else text.strip()
+    try:
+        parsed = json.loads(candidate)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"LLM intent response was not valid JSON: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise ValueError("LLM intent response must be a JSON object")
+    return parsed
+
+
+def _compact_profile_for_prompt(
+    profile_dict: dict[str, Any],
+    *,
+    max_columns: int = 40,
+    max_top_k: int = 3,
+    max_sample_rows: int = 2,
+) -> str:
+    """Serialize a bounded, always-valid JSON summary of a DatasetProfile."""
+    raw_cols = list(profile_dict.get("columns") or [])
+    compact_cols = [
+        {
+            "name": c.get("name"),
+            "arrow_type": c.get("arrow_type"),
+            "null_count": c.get("null_count"),
+            "distinct_estimate": c.get("distinct_estimate"),
+            "top_k_values": list(c.get("top_k_values") or [])[:max_top_k],
+            "sentinel_candidates": list(c.get("sentinel_candidates") or [])[:max_top_k],
+            "shape_clusters": list(c.get("shape_clusters") or [])[:max_top_k],
+        }
+        for c in raw_cols[:max_columns]
+    ]
+    payload: dict[str, Any] = {
+        "row_count": profile_dict.get("row_count"),
+        "column_count": profile_dict.get("column_count"),
+        "columns_omitted": max(0, len(raw_cols) - len(compact_cols)),
+        "columns": compact_cols,
+        "sample_header_delimited": profile_dict.get("sample_header_delimited", ""),
+        "sample_rows_delimited": list(profile_dict.get("sample_rows_delimited") or [])[:max_sample_rows],
+    }
+    return json.dumps(payload, indent=2)
 
 
 def _append_trace(state: AgentState, node: str, detail: str, **extra: Any) -> list[dict[str, Any]]:
@@ -86,7 +133,7 @@ def _heuristic_interpret(state: AgentState, profile: DatasetProfile) -> IntentIn
     ]
     ambiguities: list[str] = []
     questions: list[str] = []
-    date_hint: str | None = None
+    date_hint: Literal["DMY", "MDY", "ISO", "unknown"] | None = None
 
     if not human_response:
         for col in profile.columns:
@@ -117,7 +164,7 @@ def _heuristic_interpret(state: AgentState, profile: DatasetProfile) -> IntentIn
         target_columns=matched_cols,
         assumptions=assumptions,
         ambiguities=ambiguities,
-        date_format_hint=date_hint,  # type: ignore[arg-type]
+        date_format_hint=date_hint,
         requires_clarification=requires_clarification,
         clarification_questions=questions,
         in_my_own_words=summary,
@@ -134,7 +181,7 @@ def _llm_interpret(llm_client: LLMClient, state: AgentState, profile: DatasetPro
         "requires_clarification (bool), clarification_questions (list[str]), "
         "in_my_own_words (str), confidence (float 0..1)."
     )
-    profile_summary = json.dumps(profile.model_dump(), indent=2)[:4000]
+    profile_summary = _compact_profile_for_prompt(profile.model_dump())
     user_prompt = (
         f"Query: {state['query']}\n"
         f"Human clarification (if any): {state.get('human_response') or 'None'}\n"
@@ -147,20 +194,21 @@ def _llm_interpret(llm_client: LLMClient, state: AgentState, profile: DatasetPro
         ],
         temperature=0.0,
     )
-    cleaned = re.sub(r"^\s*```(?:json)?\s*|\s*```\s*$", "", raw_text.strip(), flags=re.IGNORECASE)
-    parsed = json.loads(cleaned)
+    parsed = _extract_json_object(raw_text)
+    raw_conf = parsed.get("confidence")
+    confidence = 0.5 if raw_conf is None else max(0.0, min(1.0, float(raw_conf)))
     return IntentInterpretation(
         original_query=state["query"],
-        objective=str(parsed.get("objective", state["query"])),
+        objective=str(parsed.get("objective") or state["query"]),
         target_columns=list(parsed.get("target_columns") or []),
         assumptions=list(parsed.get("assumptions") or []),
         ambiguities=list(parsed.get("ambiguities") or []),
         date_format_hint=parsed.get("date_format_hint"),
         requires_clarification=bool(parsed.get("requires_clarification", False)),
         clarification_questions=list(parsed.get("clarification_questions") or []),
-        in_my_own_words=str(parsed.get("in_my_own_words", state["query"])),
+        in_my_own_words=str(parsed.get("in_my_own_words") or state["query"]),
         caller_type=state.get("caller_type", "human"),
-        confidence=float(parsed.get("confidence", 0.8)),
+        confidence=confidence,
     )
 
 
@@ -168,12 +216,22 @@ def _llm_generate(llm_client: LLMClient, state: AgentState) -> tuple[str, dict[s
     system_prompt = (
         "Generate ONLY safe, standalone Python/Pandas code. "
         "Allowed imports ONLY: pandas, numpy, scipy, math, statistics, matplotlib. "
-        "Do NOT import os, sys, subprocess, socket, pathlib, or call open/eval/exec/__import__. "
-        "An input DataFrame named `df` is preloaded. Assign your final output DataFrame to `result_df` "
-        "or write Parquet to `OUTPUT_PATH`. Output pure Python code only."
+        "Do NOT import os, sys, subprocess, socket, pathlib, call open/eval/exec/__import__/type, "
+        "or call file I/O or query methods (read_csv, to_parquet, savefig, query, etc.). "
+        "An input DataFrame named `df` is preloaded. Assign your final output DataFrame to `result_df`. "
+        "Output pure Python code only."
     )
-    profile_json = json.dumps(state.get("dataset_profile") or {}, indent=2)[:4000]
-    intent_json = json.dumps(state.get("intent") or {}, indent=2)[:2000]
+    profile_json = _compact_profile_for_prompt(state.get("dataset_profile") or {})
+    intent_dict = dict(state.get("intent") or {})
+    intent_json = json.dumps(
+        {
+            "objective": intent_dict.get("objective"),
+            "target_columns": intent_dict.get("target_columns") or [],
+            "assumptions": intent_dict.get("assumptions") or [],
+            "date_format_hint": intent_dict.get("date_format_hint"),
+        },
+        indent=2,
+    )
     feedback = ""
     if state.get("last_error_type"):
         feedback = (
@@ -199,14 +257,15 @@ def _llm_generate(llm_client: LLMClient, state: AgentState) -> tuple[str, dict[s
         temperature=0.0,
     )
     choices = response.get("choices") or []
-    content = (choices[0].get("message") or {}).get("content", "") if choices else ""
+    raw_content = (choices[0].get("message") or {}).get("content") if choices else None
+    content = raw_content if isinstance(raw_content, str) else ""
     usage = response.get("usage") or {}
     token_delta = {
         "prompt_tokens": int(usage.get("prompt_tokens", 0)),
         "completion_tokens": int(usage.get("completion_tokens", 0)),
         "total_tokens": int(usage.get("total_tokens", 0)),
     }
-    return _strip_code_fences(str(content)), token_delta
+    return _strip_code_fences(content), token_delta
 
 
 @dataclass
@@ -268,7 +327,7 @@ def make_nodes(deps: PipelineDeps) -> dict[str, Callable[[AgentState], dict[str,
                 ),
             }
 
-        # Dual-caller contract: LLM callers NEVER block on interactive input
+        # LLM callers return immediately instead of waiting for interactive input.
         if caller_type == "llm":
             clar = intent.to_clarification_required()
             assert clar is not None
@@ -362,7 +421,6 @@ def make_nodes(deps: PipelineDeps) -> dict[str, Callable[[AgentState], dict[str,
                 "execution_trace": _append_trace(state, "guard", "allowed"),
             }
 
-        # AST rejection fails fast without executing or retrying
         violations = [v.model_dump() for v in result.violations]
         summary = "; ".join(v.message for v in result.violations)
         if result.syntax_error:
@@ -377,23 +435,93 @@ def make_nodes(deps: PipelineDeps) -> dict[str, Callable[[AgentState], dict[str,
         err_type, err_msg = classify(raw)
         assert err_type is not None
         sig = error_signature(err_type, err_msg)
-        sigs = list(state.get("error_signatures") or [])
-        sigs.append(sig)
+        seen_sigs = list(state.get("error_signatures") or [])
+
+        # Policy/AST violations fail fast without retrying.
+        if not result.syntax_error:
+            seen_sigs.append(sig)
+            return {
+                "guard_allowed": False,
+                "guard_violations": violations,
+                "guard_syntax_error": False,
+                "status": "disallowed",
+                "last_error_type": err_type.value,
+                "last_error_message": err_msg,
+                "last_error_signature": sig,
+                "last_traceback": summary,
+                "error_signatures": seen_sigs,
+                "latency_seconds": elapsed,
+                "execution_trace": _append_trace(
+                    state,
+                    "guard",
+                    f"rejected:{err_type.value}",
+                    signature=sig,
+                ),
+            }
+
+        # Syntax errors are semantic and retryable up to max_retries (unless circuit-broken).
+        if sig in seen_sigs:
+            seen_sigs.append(sig)
+            return {
+                "guard_allowed": False,
+                "guard_violations": violations,
+                "guard_syntax_error": True,
+                "status": "circuit_broken",
+                "circuit_breaker_tripped": True,
+                "last_error_type": err_type.value,
+                "last_error_message": err_msg,
+                "last_error_signature": sig,
+                "last_traceback": summary,
+                "error_signatures": seen_sigs,
+                "latency_seconds": elapsed,
+                "execution_trace": _append_trace(
+                    state,
+                    "guard",
+                    f"circuit_breaker_tripped:{err_type.value}",
+                    signature=sig,
+                ),
+            }
+
+        seen_sigs.append(sig)
+        current_retries = int(state.get("retry_count", 0))
+        effective_max = min(int(state.get("max_retries", deps.max_retries)), MAX_RETRIES_SEMANTIC)
+        if current_retries >= effective_max:
+            return {
+                "guard_allowed": False,
+                "guard_violations": violations,
+                "guard_syntax_error": True,
+                "status": "failed",
+                "last_error_type": err_type.value,
+                "last_error_message": err_msg,
+                "last_error_signature": sig,
+                "last_traceback": summary,
+                "error_signatures": seen_sigs,
+                "latency_seconds": elapsed,
+                "execution_trace": _append_trace(
+                    state,
+                    "guard",
+                    f"retries_exhausted:{err_type.value}",
+                    signature=sig,
+                ),
+            }
+
+        next_retry = current_retries + 1
         return {
             "guard_allowed": False,
             "guard_violations": violations,
-            "guard_syntax_error": result.syntax_error,
-            "status": "disallowed",
+            "guard_syntax_error": True,
+            "status": "running",
+            "retry_count": next_retry,
             "last_error_type": err_type.value,
             "last_error_message": err_msg,
             "last_error_signature": sig,
             "last_traceback": summary,
-            "error_signatures": sigs,
+            "error_signatures": seen_sigs,
             "latency_seconds": elapsed,
             "execution_trace": _append_trace(
                 state,
                 "guard",
-                f"rejected:{err_type.value}",
+                f"retry_{next_retry}:{err_type.value}",
                 signature=sig,
             ),
         }
@@ -456,7 +584,50 @@ def make_nodes(deps: PipelineDeps) -> dict[str, Callable[[AgentState], dict[str,
                 ),
             }
 
-        # Circuit breaker: halt early on repeated identical error_signature()
+        # Retry transient infra errors directly on execute (same code) without tripping the semantic breaker.
+        is_deterministic_diff_err = bool(
+            failure.raw_host_error and failure.raw_host_error.startswith("DIFF_ENGINE_FAILED:")
+        )
+        if RETRY_CLASS[err_type] == RetryClass.INFRA and not is_deterministic_diff_err:
+            seen_sigs.append(err_sig)
+            current_infra = int(state.get("infra_retry_count", 0))
+            if current_infra >= MAX_RETRIES_INFRA:
+                return {
+                    "proposal_id": prop.proposal_id,
+                    "status": "failed",
+                    "last_error_type": err_type.value,
+                    "last_error_message": failure.message,
+                    "last_error_signature": err_sig,
+                    "last_traceback": traceback_text,
+                    "error_signatures": seen_sigs,
+                    "latency_seconds": elapsed,
+                    "execution_trace": _append_trace(
+                        state,
+                        "execute",
+                        f"infra_retries_exhausted:{err_type.value}",
+                        signature=err_sig,
+                    ),
+                }
+            next_infra = current_infra + 1
+            return {
+                "proposal_id": prop.proposal_id,
+                "status": "running",
+                "infra_retry_count": next_infra,
+                "last_error_type": err_type.value,
+                "last_error_message": failure.message,
+                "last_error_signature": err_sig,
+                "last_traceback": traceback_text,
+                "error_signatures": seen_sigs,
+                "latency_seconds": elapsed,
+                "execution_trace": _append_trace(
+                    state,
+                    "execute",
+                    f"infra_retry_{next_infra}:{err_type.value}",
+                    signature=err_sig,
+                ),
+            }
+
+        # Circuit breaker: halt early on repeated identical semantic error_signature()
         if err_sig in seen_sigs:
             seen_sigs.append(err_sig)
             return {

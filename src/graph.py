@@ -9,7 +9,7 @@ from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command
 
-from core.contracts import MAX_RETRIES_SEMANTIC, CallerType
+from core.contracts import MAX_RETRIES_SEMANTIC, CallerType, ErrorTaxonomy
 from src.nodes import PipelineDeps, make_nodes
 from src.state import AgentState, make_initial_state
 
@@ -23,11 +23,15 @@ def _route_after_confirm(state: AgentState) -> str:
 def _route_after_guard(state: AgentState) -> str:
     if state.get("guard_allowed"):
         return "execute"
+    if state.get("status") == "running":
+        return "generate"
     return END
 
 
 def _route_after_execute(state: AgentState) -> str:
     if state.get("status") == "running":
+        if state.get("last_error_type") == ErrorTaxonomy.INFRA_SANDBOX_ERROR.value:
+            return "execute"
         return "generate"
     return END
 
@@ -54,12 +58,12 @@ def build_graph(deps: PipelineDeps, *, checkpointer: Any | None = None) -> Any:
     workflow.add_conditional_edges(
         "guard",
         _route_after_guard,
-        {"execute": "execute", END: END},
+        {"execute": "execute", "generate": "generate", END: END},
     )
     workflow.add_conditional_edges(
         "execute",
         _route_after_execute,
-        {"generate": "generate", END: END},
+        {"generate": "generate", "execute": "execute", END: END},
     )
 
     saver = checkpointer if checkpointer is not None else MemorySaver()

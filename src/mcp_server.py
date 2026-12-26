@@ -1,7 +1,8 @@
-"""Thin stdio MCP server exposing inspect_dataset and query_pandas_agent (locked to caller_type='llm')."""
+"""Stdio MCP server exposing inspect_dataset and query_python_agent."""
 
 from __future__ import annotations
 
+import os
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -11,40 +12,74 @@ from mcp.server.mcpserver import MCPServer
 from backends.local_proc import LocalProcBackend
 from core.config import LLMClient, get_settings
 from core.engine import SandboxEngine
+from core.fs_utils import open_regular_file_nofollow
 from core.profiler import profile_parquet
 from src.graph import ask, build_graph
 from src.nodes import PipelineDeps
 
+_MAX_TOP_K = 50
+_MAX_SAMPLE_ROWS = 20
+
 
 def _default_deps() -> PipelineDeps:
     settings = get_settings()
-    workspace = Path(tempfile.gettempdir()) / "nl_to_pandas_agent_mcp_ws"
+    workspace = (
+        Path(settings.mcp_workspace_dir).resolve()
+        if settings.mcp_workspace_dir
+        else Path(tempfile.mkdtemp(prefix="nl_to_python_agent_mcp_"))
+    )
     engine = SandboxEngine(
         LocalProcBackend(),
         workspace,
         trust_generated_code=settings.trust_generated_code,
     )
-    client = LLMClient(settings)
-    return PipelineDeps(engine=engine, llm_client=client)
+    return PipelineDeps(engine=engine, llm_client=LLMClient(settings))
 
 
-def create_mcp_server(deps: PipelineDeps | None = None) -> MCPServer:
-    """Create the MCPServer instance with LLM-safe tools (no approval override params)."""
+def _resolve_allowed_root(override: Path | str | None) -> Path:
+    if override is not None:
+        return Path(override).resolve()
+    configured = get_settings().mcp_allowed_data_root
+    return Path(configured).resolve() if configured else Path.cwd().resolve()
+
+
+def _validate_dataset_path(dataset_path: str, allowed_root: Path) -> Path:
+    candidate = Path(dataset_path)
+    resolved = candidate.resolve()
+    try:
+        resolved.relative_to(allowed_root)
+    except ValueError as exc:
+        raise ValueError(
+            f"dataset_path '{dataset_path}' must be inside allowed root '{allowed_root}'"
+        ) from exc
+    fd = open_regular_file_nofollow(resolved)
+    os.close(fd)
+    return resolved
+
+
+def create_mcp_server(
+    deps: PipelineDeps | None = None,
+    *,
+    allowed_data_root: Path | str | None = None,
+) -> MCPServer:
+    """Create the MCPServer instance with confined data access and non-blocking LLM execution."""
     server = MCPServer(
-        name="nl-to-pandas-agent",
+        name="nl-to-python-agent",
         instructions=(
-            "Dataset-agnostic Python/Pandas analytics agent. "
-            "All calls to query_pandas_agent are strictly locked to caller_type='llm' "
-            "and never accept approval overrides."
+            "Dataset-agnostic Python analytics agent. Tool calls run non-blocking "
+            "as caller_type='llm' against Parquet files inside the configured data root."
         ),
     )
 
-    runtime_deps: dict[str, PipelineDeps | None] = {"deps": deps}
+    runtime: dict[str, Any] = {"deps": deps, "graph": None}
+    data_root = _resolve_allowed_root(allowed_data_root)
 
-    def _get_deps() -> PipelineDeps:
-        if runtime_deps["deps"] is None:
-            runtime_deps["deps"] = _default_deps()
-        return runtime_deps["deps"]
+    def _get_graph() -> Any:
+        if runtime["deps"] is None:
+            runtime["deps"] = _default_deps()
+        if runtime["graph"] is None:
+            runtime["graph"] = build_graph(runtime["deps"])
+        return runtime["graph"]
 
     @server.tool()
     def inspect_dataset(
@@ -53,26 +88,27 @@ def create_mcp_server(deps: PipelineDeps | None = None) -> MCPServer:
         sample_rows: int = 3,
     ) -> dict[str, Any]:
         """Profile a Parquet dataset on the host (dtypes, nulls, sentinels, shapes, samples)."""
-        profile = profile_parquet(
-            dataset_path,
-            top_k=top_k,
-            sample_rows=sample_rows,
-        )
+        if not (1 <= top_k <= _MAX_TOP_K):
+            raise ValueError(f"top_k must be between 1 and {_MAX_TOP_K}")
+        if not (0 <= sample_rows <= _MAX_SAMPLE_ROWS):
+            raise ValueError(f"sample_rows must be between 0 and {_MAX_SAMPLE_ROWS}")
+        safe_path = _validate_dataset_path(dataset_path, data_root)
+        profile = profile_parquet(safe_path, top_k=top_k, sample_rows=sample_rows)
         return profile.model_dump()
 
     @server.tool()
-    def query_pandas_agent(
+    def query_python_agent(
         query: str,
         dataset_path: str,
         max_retries: int = 3,
     ) -> dict[str, Any]:
-        """Run an analytics request locked to caller_type='llm' (non-blocking, no approval override)."""
-        active_deps = _get_deps()
-        graph = build_graph(active_deps)
+        """Run an analytics request as caller_type='llm' and return status, diff, or clarification."""
+        safe_path = _validate_dataset_path(dataset_path, data_root)
+        graph = _get_graph()
         result = ask(
             graph,
             query=query,
-            dataset_path=dataset_path,
+            dataset_path=str(safe_path),
             caller_type="llm",
             pre_approved=False,
             max_retries=min(max(0, int(max_retries)), 3),
