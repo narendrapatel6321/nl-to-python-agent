@@ -120,26 +120,37 @@ class TestCorruptGenerator:
 class TestQuestionsBenchmarkSchema:
     def test_exact_counts_stratification_and_unique_ids(self) -> None:
         raw = _load_raw_questions()
-        assert len(raw) == 40
+        assert len(raw) == 90
 
         ids = [item["id"] for item in raw]
-        assert len(set(ids)) == 40
+        assert len(set(ids)) == 90
 
         split_counts = Counter(item["split"] for item in raw)
-        assert split_counts == {"dev": 12, "test": 28}
+        assert split_counts == {"dev": 30, "test": 60}
 
         bucket_counts = Counter(item["bucket"] for item in raw)
         assert bucket_counts == {
-            "transform": 16,
-            "flag": 14,
-            "ask_clarification": 10,
+            "transform": 36,
+            "flag": 30,
+            "ask_clarification": 24,
         }
+
+        difficulty_counts = Counter(item["difficulty"] for item in raw)
+        assert difficulty_counts == {"easy": 30, "medium": 30, "hard": 30}
+
+        dev_items = [x for x in raw if x["split"] == "dev"]
+        test_items = [x for x in raw if x["split"] == "test"]
+        assert Counter(x["bucket"] for x in dev_items) == {"transform": 12, "flag": 10, "ask_clarification": 8}
+        assert Counter(x["bucket"] for x in test_items) == {"transform": 24, "flag": 20, "ask_clarification": 16}
+        assert Counter(x["difficulty"] for x in dev_items) == {"easy": 10, "medium": 10, "hard": 10}
+        assert Counter(x["difficulty"] for x in test_items) == {"easy": 20, "medium": 20, "hard": 20}
 
         # Verify each task specifies all required fields and valid values
         required_keys = {
             "id",
             "split",
             "bucket",
+            "difficulty",
             "dataset_key",
             "seed",
             "question",
@@ -158,6 +169,7 @@ class TestQuestionsBenchmarkSchema:
             missing = required_keys - set(item.keys())
             assert not missing, f"Task {item.get('id')} missing keys: {missing}"
             assert "query" not in item, f"Task {item.get('id')} should not duplicate 'query'"
+            assert item["difficulty"] in {"easy", "medium", "hard"}
             assert item["dataset_key"] in DATASET_SPECS
             assert item["seed"] is None or isinstance(item["seed"], int)
             assert item["question"].strip() != ""
@@ -178,9 +190,9 @@ class TestQuestionsBenchmarkSchema:
         dev_cases = load_questions(QUESTIONS_PATH, split="dev")
         test_cases = load_questions(QUESTIONS_PATH, split="test")
 
-        assert len(all_cases) == 40
-        assert len(dev_cases) == 12
-        assert len(test_cases) == 28
+        assert len(all_cases) == 90
+        assert len(dev_cases) == 30
+        assert len(test_cases) == 60
         assert all(isinstance(c, EvalCase) for c in all_cases)
 
 

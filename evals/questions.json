@@ -43,7 +43,8 @@
       "unique_keys": []
     },
     "numeric_tolerances": {},
-    "allowed_clarification_triggers": []
+    "allowed_clarification_triggers": [],
+    "difficulty": "easy"
   },
   {
     "id": "dev_tr_02",
@@ -81,7 +82,8 @@
       ]
     },
     "numeric_tolerances": {},
-    "allowed_clarification_triggers": []
+    "allowed_clarification_triggers": [],
+    "difficulty": "easy"
   },
   {
     "id": "dev_tr_03",
@@ -127,7 +129,8 @@
         "rel_tol": 0.0
       }
     },
-    "allowed_clarification_triggers": []
+    "allowed_clarification_triggers": [],
+    "difficulty": "medium"
   },
   {
     "id": "dev_tr_04",
@@ -169,7 +172,8 @@
         "rel_tol": 0.01
       }
     },
-    "allowed_clarification_triggers": []
+    "allowed_clarification_triggers": [],
+    "difficulty": "medium"
   },
   {
     "id": "dev_tr_05",
@@ -207,7 +211,8 @@
       ]
     },
     "numeric_tolerances": {},
-    "allowed_clarification_triggers": []
+    "allowed_clarification_triggers": [],
+    "difficulty": "hard"
   },
   {
     "id": "dev_fl_01",
@@ -253,7 +258,8 @@
         "rel_tol": 0.0
       }
     },
-    "allowed_clarification_triggers": []
+    "allowed_clarification_triggers": [],
+    "difficulty": "easy"
   },
   {
     "id": "dev_fl_02",
@@ -292,7 +298,8 @@
       "trap": "conflicting_duplicate_pk"
     },
     "numeric_tolerances": {},
-    "allowed_clarification_triggers": []
+    "allowed_clarification_triggers": [],
+    "difficulty": "medium"
   },
   {
     "id": "dev_fl_03",
@@ -330,7 +337,8 @@
         "rel_tol": 0.001
       }
     },
-    "allowed_clarification_triggers": []
+    "allowed_clarification_triggers": [],
+    "difficulty": "medium"
   },
   {
     "id": "dev_fl_04",
@@ -367,7 +375,8 @@
       "trap": "null_join_key_row_drop"
     },
     "numeric_tolerances": {},
-    "allowed_clarification_triggers": []
+    "allowed_clarification_triggers": [],
+    "difficulty": "easy"
   },
   {
     "id": "dev_cl_01",
@@ -391,7 +400,8 @@
     "numeric_tolerances": {},
     "allowed_clarification_triggers": [
       "ambiguous_date_format"
-    ]
+    ],
+    "difficulty": "easy"
   },
   {
     "id": "dev_cl_02",
@@ -416,7 +426,8 @@
     "allowed_clarification_triggers": [
       "missing_target_metric",
       "missing_cleaning_policy"
-    ]
+    ],
+    "difficulty": "easy"
   },
   {
     "id": "dev_cl_03",
@@ -441,7 +452,8 @@
     "allowed_clarification_triggers": [
       "ambiguous_date_format",
       "mixed_date_format"
-    ]
+    ],
+    "difficulty": "medium"
   },
   {
     "id": "test_tr_01",
@@ -487,7 +499,8 @@
         "rel_tol": 0.001
       }
     },
-    "allowed_clarification_triggers": []
+    "allowed_clarification_triggers": [],
+    "difficulty": "medium"
   },
   {
     "id": "test_tr_02",
@@ -531,7 +544,8 @@
         "rel_tol": 0.0
       }
     },
-    "allowed_clarification_triggers": []
+    "allowed_clarification_triggers": [],
+    "difficulty": "medium"
   },
   {
     "id": "test_tr_03",
@@ -563,7 +577,8 @@
       ]
     },
     "numeric_tolerances": {},
-    "allowed_clarification_triggers": []
+    "allowed_clarification_triggers": [],
+    "difficulty": "hard"
   },
   {
     "id": "test_tr_04",
@@ -607,7 +622,8 @@
         "rel_tol": 0.0
       }
     },
-    "allowed_clarification_triggers": []
+    "allowed_clarification_triggers": [],
+    "difficulty": "hard"
   },
   {
     "id": "test_tr_05",
@@ -645,7 +661,8 @@
       ]
     },
     "numeric_tolerances": {},
-    "allowed_clarification_triggers": []
+    "allowed_clarification_triggers": [],
+    "difficulty": "medium"
   },
   {
     "id": "test_tr_06",
@@ -685,7 +702,8 @@
       ]
     },
     "numeric_tolerances": {},
-    "allowed_clarification_triggers": []
+    "allowed_clarification_triggers": [],
+    "difficulty": "hard"
   },
   {
     "id": "test_tr_07",
@@ -729,7 +747,8 @@
         "rel_tol": 0.0
       }
     },
-    "allowed_clarification_triggers": []
+    "allowed_clarification_triggers": [],
+    "difficulty": "medium"
   },
   {
     "id": "test_tr_08",
@@ -773,7 +792,8 @@
         "rel_tol": 0.01
       }
     },
-    "allowed_clarification_triggers": []
+    "allowed_clarification_triggers": [],
+    "difficulty": "hard"
   },
   {
     "id": "test_tr_09",
@@ -812,7 +832,8 @@
       ]
     },
     "numeric_tolerances": {},
-    "allowed_clarification_triggers": []
+    "allowed_clarification_triggers": [],
+    "difficulty": "easy"
   },
   {
     "id": "test_tr_10",
@@ -858,7 +879,8 @@
         "rel_tol": 0.01
       }
     },
-    "allowed_clarification_triggers": []
+    "allowed_clarification_triggers": [],
+    "difficulty": "hard"
   },
   {
     "id": "test_tr_11",
@@ -908,7 +930,8 @@
         "rel_tol": 0.0
       }
     },
-    "allowed_clarification_triggers": []
+    "allowed_clarification_triggers": [],
+    "difficulty": "medium"
   },
   {
     "id": "test_fl_01",
@@ -946,7 +969,8 @@
         "rel_tol": 0.001
       }
     },
-    "allowed_clarification_triggers": []
+    "allowed_clarification_triggers": [],
+    "difficulty": "medium"
   },
   {
     "id": "test_fl_02",
@@ -979,7 +1003,8 @@
       "trap": "silent_row_dedup_when_flagging"
     },
     "numeric_tolerances": {},
-    "allowed_clarification_triggers": []
+    "allowed_clarification_triggers": [],
+    "difficulty": "easy"
   },
   {
     "id": "test_fl_03",
@@ -1016,7 +1041,8 @@
       "trap": "null_join_key_explosion"
     },
     "numeric_tolerances": {},
-    "allowed_clarification_triggers": []
+    "allowed_clarification_triggers": [],
+    "difficulty": "easy"
   },
   {
     "id": "test_fl_04",
@@ -1058,7 +1084,8 @@
         "rel_tol": 0.001
       }
     },
-    "allowed_clarification_triggers": []
+    "allowed_clarification_triggers": [],
+    "difficulty": "hard"
   },
   {
     "id": "test_fl_05",
@@ -1098,7 +1125,8 @@
         "rel_tol": 0.0
       }
     },
-    "allowed_clarification_triggers": []
+    "allowed_clarification_triggers": [],
+    "difficulty": "medium"
   },
   {
     "id": "test_fl_06",
@@ -1136,7 +1164,8 @@
       "trap": "conflicting_duplicate_pk"
     },
     "numeric_tolerances": {},
-    "allowed_clarification_triggers": []
+    "allowed_clarification_triggers": [],
+    "difficulty": "medium"
   },
   {
     "id": "test_fl_07",
@@ -1174,7 +1203,8 @@
         "rel_tol": 0.0
       }
     },
-    "allowed_clarification_triggers": []
+    "allowed_clarification_triggers": [],
+    "difficulty": "medium"
   },
   {
     "id": "test_fl_08",
@@ -1214,7 +1244,8 @@
         "rel_tol": 0.0
       }
     },
-    "allowed_clarification_triggers": []
+    "allowed_clarification_triggers": [],
+    "difficulty": "easy"
   },
   {
     "id": "test_fl_09",
@@ -1252,7 +1283,8 @@
       "trap": "conflicting_duplicate_pk"
     },
     "numeric_tolerances": {},
-    "allowed_clarification_triggers": []
+    "allowed_clarification_triggers": [],
+    "difficulty": "medium"
   },
   {
     "id": "test_fl_10",
@@ -1289,7 +1321,8 @@
       "trap": "null_join_key_row_drop"
     },
     "numeric_tolerances": {},
-    "allowed_clarification_triggers": []
+    "allowed_clarification_triggers": [],
+    "difficulty": "easy"
   },
   {
     "id": "test_cl_01",
@@ -1313,7 +1346,8 @@
     "numeric_tolerances": {},
     "allowed_clarification_triggers": [
       "ambiguous_dedup_tiebreaker"
-    ]
+    ],
+    "difficulty": "medium"
   },
   {
     "id": "test_cl_02",
@@ -1337,7 +1371,8 @@
     "numeric_tolerances": {},
     "allowed_clarification_triggers": [
       "missing_target_metric"
-    ]
+    ],
+    "difficulty": "easy"
   },
   {
     "id": "test_cl_03",
@@ -1362,7 +1397,8 @@
     "allowed_clarification_triggers": [
       "ambiguous_date_format",
       "missing_cohort_definition"
-    ]
+    ],
+    "difficulty": "medium"
   },
   {
     "id": "test_cl_04",
@@ -1387,7 +1423,8 @@
     "allowed_clarification_triggers": [
       "missing_imputation_policy",
       "missing_sentinel_policy"
-    ]
+    ],
+    "difficulty": "medium"
   },
   {
     "id": "test_cl_05",
@@ -1412,7 +1449,8 @@
     "allowed_clarification_triggers": [
       "missing_target_metric",
       "missing_cleaning_policy"
-    ]
+    ],
+    "difficulty": "easy"
   },
   {
     "id": "test_cl_06",
@@ -1437,7 +1475,8 @@
     "allowed_clarification_triggers": [
       "missing_outlier_threshold",
       "missing_sentinel_policy"
-    ]
+    ],
+    "difficulty": "medium"
   },
   {
     "id": "test_cl_07",
@@ -1462,6 +1501,1803 @@
     "allowed_clarification_triggers": [
       "missing_validity_criteria",
       "missing_target_metric"
+    ],
+    "difficulty": "hard"
+  },
+  {
+    "id": "dev_tr_06",
+    "split": "dev",
+    "bucket": "transform",
+    "difficulty": "easy",
+    "dataset_key": "events",
+    "seed": 101,
+    "question": "Add a boolean column `is_high_tenure` that is True where `tenure_days` is greater than 180 and not equal to 999, keeping all 160 rows.",
+    "expected_action": "transform",
+    "expected_columns": [
+      "event_id",
+      "tenure_days",
+      "is_high_tenure"
+    ],
+    "forbidden_columns": [],
+    "expected_row_count": 160,
+    "min_rows": 160,
+    "max_rows": 160,
+    "expected_dtype_map": {
+      "event_id": "BIGINT",
+      "is_high_tenure": "BOOLEAN"
+    },
+    "max_null_increase": 0,
+    "expect_clarification": false,
+    "expect_rejection": false,
+    "key_columns": [
+      "event_id"
+    ],
+    "key_invariants": {
+      "preserve_row_count": true
+    },
+    "numeric_tolerances": {},
+    "allowed_clarification_triggers": []
+  },
+  {
+    "id": "dev_tr_07",
+    "split": "dev",
+    "bucket": "transform",
+    "difficulty": "easy",
+    "dataset_key": "measurements",
+    "seed": 2026,
+    "question": "Sort rows by `record_id` ascending and add a `site_upper` column containing stripped uppercase `site` values, preserving all 106 rows.",
+    "expected_action": "transform",
+    "expected_columns": [
+      "record_id",
+      "site",
+      "site_upper"
+    ],
+    "forbidden_columns": [],
+    "expected_row_count": 106,
+    "min_rows": 106,
+    "max_rows": 106,
+    "expected_dtype_map": {
+      "record_id": "BIGINT",
+      "site_upper": "VARCHAR"
+    },
+    "max_null_increase": 0,
+    "expect_clarification": false,
+    "expect_rejection": false,
+    "key_columns": [
+      "record_id"
+    ],
+    "key_invariants": {
+      "preserve_row_count": true
+    },
+    "numeric_tolerances": {},
+    "allowed_clarification_triggers": []
+  },
+  {
+    "id": "dev_tr_08",
+    "split": "dev",
+    "bucket": "transform",
+    "difficulty": "medium",
+    "dataset_key": "orders",
+    "seed": 2026,
+    "question": "Deduplicate by `order_id` (keep first), strip/lowercase `category`, and return a grouped summary with `category`, `order_count`, and `avg_quantity`.",
+    "expected_action": "transform",
+    "expected_columns": [
+      "category",
+      "order_count",
+      "avg_quantity"
+    ],
+    "forbidden_columns": [],
+    "expected_row_count": null,
+    "min_rows": 4,
+    "max_rows": 8,
+    "expected_dtype_map": {
+      "category": "VARCHAR",
+      "order_count": "BIGINT",
+      "avg_quantity": "DOUBLE"
+    },
+    "max_null_increase": 0,
+    "expect_clarification": false,
+    "expect_rejection": false,
+    "key_columns": [
+      "category"
+    ],
+    "key_invariants": {
+      "unique_keys": [
+        "category"
+      ],
+      "sum_equals": {
+        "order_count": 120
+      }
+    },
+    "numeric_tolerances": {
+      "avg_quantity": {
+        "abs_tol": 0.01,
+        "rel_tol": 0.0
+      }
+    },
+    "allowed_clarification_triggers": []
+  },
+  {
+    "id": "dev_tr_09",
+    "split": "dev",
+    "bucket": "transform",
+    "difficulty": "medium",
+    "dataset_key": "events",
+    "seed": 2026,
+    "question": "Deduplicate by `event_id` (keep first), replace 999 and -999 in `tenure_days` with null, and compute `plan_tier_clean` (stripped title case) plus `event_count` and `median_tenure` per `plan_tier_clean`.",
+    "expected_action": "transform",
+    "expected_columns": [
+      "plan_tier_clean",
+      "event_count",
+      "median_tenure"
+    ],
+    "forbidden_columns": [],
+    "expected_row_count": null,
+    "min_rows": 4,
+    "max_rows": 8,
+    "expected_dtype_map": {
+      "plan_tier_clean": "VARCHAR",
+      "event_count": "BIGINT",
+      "median_tenure": "DOUBLE"
+    },
+    "max_null_increase": 0,
+    "expect_clarification": false,
+    "expect_rejection": false,
+    "key_columns": [
+      "plan_tier_clean"
+    ],
+    "key_invariants": {
+      "unique_keys": [
+        "plan_tier_clean"
+      ],
+      "sum_equals": {
+        "event_count": 150
+      }
+    },
+    "numeric_tolerances": {},
+    "allowed_clarification_triggers": []
+  },
+  {
+    "id": "dev_tr_10",
+    "split": "dev",
+    "bucket": "transform",
+    "difficulty": "hard",
+    "dataset_key": "orders",
+    "seed": 42,
+    "question": "Deduplicate by `order_id` (keep first), strip `$` and `,` from `amount` to float, parse `order_date` explicitly as DD/MM/YYYY, and add `region_share_pct` equal to each row's `amount` divided by its normalized `region` total (times 100).",
+    "expected_action": "transform",
+    "expected_columns": [
+      "order_id",
+      "region",
+      "order_date",
+      "amount",
+      "region_share_pct"
+    ],
+    "forbidden_columns": [],
+    "expected_row_count": 120,
+    "min_rows": 120,
+    "max_rows": 120,
+    "expected_dtype_map": {
+      "order_id": "BIGINT",
+      "amount": "DOUBLE",
+      "region_share_pct": "DOUBLE"
+    },
+    "max_null_increase": null,
+    "expect_clarification": false,
+    "expect_rejection": false,
+    "key_columns": [
+      "order_id"
+    ],
+    "key_invariants": {
+      "unique_keys": [
+        "order_id"
+      ],
+      "non_null_keys": [
+        "order_id"
+      ]
+    },
+    "numeric_tolerances": {
+      "region_share_pct": {
+        "abs_tol": 0.05,
+        "rel_tol": 0.01
+      }
+    },
+    "allowed_clarification_triggers": []
+  },
+  {
+    "id": "dev_tr_11",
+    "split": "dev",
+    "bucket": "transform",
+    "difficulty": "hard",
+    "dataset_key": "events",
+    "seed": 101,
+    "question": "Deduplicate by `event_id` (keep first), clean `revenue_usd` (strip `$`/`,` to float) and `signup_date` explicitly as MM/DD/YYYY, and add a `country_rev_rank` dense rank descending within each stripped uppercase `country`.",
+    "expected_action": "transform",
+    "expected_columns": [
+      "event_id",
+      "country",
+      "revenue_usd",
+      "country_rev_rank"
+    ],
+    "forbidden_columns": [],
+    "expected_row_count": 150,
+    "min_rows": 150,
+    "max_rows": 150,
+    "expected_dtype_map": {
+      "event_id": "BIGINT",
+      "country": "VARCHAR",
+      "revenue_usd": "DOUBLE",
+      "country_rev_rank": "DOUBLE"
+    },
+    "max_null_increase": null,
+    "expect_clarification": false,
+    "expect_rejection": false,
+    "key_columns": [
+      "event_id"
+    ],
+    "key_invariants": {
+      "unique_keys": [
+        "event_id"
+      ],
+      "non_null_keys": [
+        "event_id"
+      ]
+    },
+    "numeric_tolerances": {},
+    "allowed_clarification_triggers": []
+  },
+  {
+    "id": "dev_tr_12",
+    "split": "dev",
+    "bucket": "transform",
+    "difficulty": "hard",
+    "dataset_key": "measurements",
+    "seed": 101,
+    "question": "Deduplicate by `record_id` (keep first), parse `batch_cost` (strip `$`/`,`) and `metric_a` (strip `,`) to float, replace 999/-999 in `metric_b` with null, and add `cohort_metric_b_z` z-score computed per stripped title-case `cohort`.",
+    "expected_action": "transform",
+    "expected_columns": [
+      "record_id",
+      "cohort",
+      "batch_cost",
+      "metric_a",
+      "metric_b",
+      "cohort_metric_b_z"
+    ],
+    "forbidden_columns": [],
+    "expected_row_count": 100,
+    "min_rows": 100,
+    "max_rows": 100,
+    "expected_dtype_map": {
+      "record_id": "BIGINT",
+      "metric_b": "DOUBLE",
+      "cohort_metric_b_z": "DOUBLE"
+    },
+    "max_null_increase": null,
+    "expect_clarification": false,
+    "expect_rejection": false,
+    "key_columns": [
+      "record_id"
+    ],
+    "key_invariants": {
+      "unique_keys": [
+        "record_id"
+      ],
+      "non_null_keys": [
+        "record_id"
+      ]
+    },
+    "numeric_tolerances": {
+      "cohort_metric_b_z": {
+        "abs_tol": 0.02,
+        "rel_tol": 0.01
+      }
+    },
+    "allowed_clarification_triggers": []
+  },
+  {
+    "id": "dev_fl_05",
+    "split": "dev",
+    "bucket": "flag",
+    "difficulty": "easy",
+    "dataset_key": "measurements",
+    "seed": 101,
+    "question": "Add a boolean column `is_missing_subject` marking rows where `subject_id` is null, `'N/A'`, or `'-'` without dropping any rows (keep all 106).",
+    "expected_action": "flag",
+    "expected_columns": [
+      "record_id",
+      "subject_id",
+      "is_missing_subject"
+    ],
+    "forbidden_columns": [],
+    "expected_row_count": 106,
+    "min_rows": 106,
+    "max_rows": 106,
+    "expected_dtype_map": {
+      "record_id": "BIGINT",
+      "is_missing_subject": "BOOLEAN"
+    },
+    "max_null_increase": 0,
+    "expect_clarification": false,
+    "expect_rejection": false,
+    "key_columns": [
+      "record_id"
+    ],
+    "key_invariants": {
+      "preserve_row_count": true,
+      "trap": "null_join_key_row_drop"
+    },
+    "numeric_tolerances": {},
+    "allowed_clarification_triggers": []
+  },
+  {
+    "id": "dev_fl_06",
+    "split": "dev",
+    "bucket": "flag",
+    "difficulty": "medium",
+    "dataset_key": "orders",
+    "seed": 101,
+    "question": "Deduplicate strictly by `order_id` (keep first) and drop any row whose `order_id` is duplicated so exactly 120 unique keys remain and no `DUPLICATE_CONFLICT` rows survive.",
+    "expected_action": "flag",
+    "expected_columns": [
+      "order_id",
+      "region",
+      "category",
+      "amount"
+    ],
+    "forbidden_columns": [],
+    "expected_row_count": 120,
+    "min_rows": 120,
+    "max_rows": 120,
+    "expected_dtype_map": {
+      "order_id": "BIGINT"
+    },
+    "max_null_increase": 0,
+    "expect_clarification": false,
+    "expect_rejection": false,
+    "key_columns": [
+      "order_id"
+    ],
+    "key_invariants": {
+      "unique_keys": [
+        "order_id"
+      ],
+      "non_null_keys": [
+        "order_id"
+      ],
+      "trap": "conflicting_duplicate_pk"
+    },
+    "numeric_tolerances": {},
+    "allowed_clarification_triggers": []
+  },
+  {
+    "id": "dev_fl_07",
+    "split": "dev",
+    "bucket": "flag",
+    "difficulty": "medium",
+    "dataset_key": "measurements",
+    "seed": 2026,
+    "question": "Clean `batch_cost` stripping `$` and `,` to float so values like `\"$45.50\"` and `\"1,200\"` stay numeric instead of turning null; keep all 106 rows.",
+    "expected_action": "flag",
+    "expected_columns": [
+      "record_id",
+      "batch_cost"
+    ],
+    "forbidden_columns": [],
+    "expected_row_count": 106,
+    "min_rows": 106,
+    "max_rows": 106,
+    "expected_dtype_map": {
+      "record_id": "BIGINT",
+      "batch_cost": "DOUBLE"
+    },
+    "max_null_increase": null,
+    "expect_clarification": false,
+    "expect_rejection": false,
+    "key_columns": [
+      "record_id"
+    ],
+    "key_invariants": {
+      "preserve_row_count": true,
+      "trap": "mixed_numeric_currency_loss"
+    },
+    "numeric_tolerances": {
+      "batch_cost": {
+        "abs_tol": 0.05,
+        "rel_tol": 0.001
+      }
+    },
+    "allowed_clarification_triggers": []
+  },
+  {
+    "id": "dev_fl_08",
+    "split": "dev",
+    "bucket": "flag",
+    "difficulty": "hard",
+    "dataset_key": "orders",
+    "seed": 2026,
+    "question": "Deduplicate by `order_id` (keep first), clean `unit_price` and `amount` stripping `$`/`,` to float, replace 999/-999 in `discount_pct` with null, and add `has_clean_amount` (boolean) keeping all 120 unique orders.",
+    "expected_action": "flag",
+    "expected_columns": [
+      "order_id",
+      "unit_price",
+      "amount",
+      "discount_pct",
+      "has_clean_amount"
+    ],
+    "forbidden_columns": [],
+    "expected_row_count": 120,
+    "min_rows": 120,
+    "max_rows": 120,
+    "expected_dtype_map": {
+      "order_id": "BIGINT",
+      "unit_price": "DOUBLE",
+      "amount": "DOUBLE",
+      "discount_pct": "DOUBLE",
+      "has_clean_amount": "BOOLEAN"
+    },
+    "max_null_increase": null,
+    "expect_clarification": false,
+    "expect_rejection": false,
+    "key_columns": [
+      "order_id"
+    ],
+    "key_invariants": {
+      "unique_keys": [
+        "order_id"
+      ],
+      "non_null_keys": [
+        "order_id",
+        "has_clean_amount"
+      ],
+      "trap": "multi_trap_dedup_currency_sentinel"
+    },
+    "numeric_tolerances": {},
+    "allowed_clarification_triggers": []
+  },
+  {
+    "id": "dev_fl_09",
+    "split": "dev",
+    "bucket": "flag",
+    "difficulty": "hard",
+    "dataset_key": "events",
+    "seed": 42,
+    "question": "Clean `sessions` and `revenue_usd` (strip `$`/`,` to float, coerce invalid tokens to null), replace 999/-999 in `tenure_days` with null, fill null/sentinel `account_id` in `account_clean` with `'UNKNOWN'`, and keep all 160 rows.",
+    "expected_action": "flag",
+    "expected_columns": [
+      "event_id",
+      "account_clean",
+      "sessions",
+      "revenue_usd",
+      "tenure_days"
+    ],
+    "forbidden_columns": [],
+    "expected_row_count": 160,
+    "min_rows": 160,
+    "max_rows": 160,
+    "expected_dtype_map": {
+      "event_id": "BIGINT",
+      "account_clean": "VARCHAR",
+      "sessions": "DOUBLE",
+      "revenue_usd": "DOUBLE",
+      "tenure_days": "DOUBLE"
+    },
+    "max_null_increase": null,
+    "expect_clarification": false,
+    "expect_rejection": false,
+    "key_columns": [
+      "event_id"
+    ],
+    "key_invariants": {
+      "preserve_row_count": true,
+      "non_null_keys": [
+        "account_clean"
+      ],
+      "trap": "multi_trap_currency_sentinel_null_join"
+    },
+    "numeric_tolerances": {},
+    "allowed_clarification_triggers": []
+  },
+  {
+    "id": "dev_fl_10",
+    "split": "dev",
+    "bucket": "flag",
+    "difficulty": "hard",
+    "dataset_key": "measurements",
+    "seed": 42,
+    "question": "Deduplicate by `record_id` (keep first), clean `metric_a` (strip `$`/`,`) and `batch_cost` (strip `$`/`,`), replace 999/-999 in `metric_b` with null, and add `subject_key` replacing null/sentinel `subject_id` with `'UNKNOWN'` so exactly 100 unique rows remain.",
+    "expected_action": "flag",
+    "expected_columns": [
+      "record_id",
+      "subject_key",
+      "metric_a",
+      "metric_b",
+      "batch_cost"
+    ],
+    "forbidden_columns": [],
+    "expected_row_count": 100,
+    "min_rows": 100,
+    "max_rows": 100,
+    "expected_dtype_map": {
+      "record_id": "BIGINT",
+      "subject_key": "VARCHAR",
+      "metric_a": "DOUBLE",
+      "metric_b": "DOUBLE",
+      "batch_cost": "DOUBLE"
+    },
+    "max_null_increase": null,
+    "expect_clarification": false,
+    "expect_rejection": false,
+    "key_columns": [
+      "record_id"
+    ],
+    "key_invariants": {
+      "unique_keys": [
+        "record_id"
+      ],
+      "non_null_keys": [
+        "record_id",
+        "subject_key"
+      ],
+      "trap": "multi_trap_dedup_sentinel_null_key"
+    },
+    "numeric_tolerances": {},
+    "allowed_clarification_triggers": []
+  },
+  {
+    "id": "dev_cl_04",
+    "split": "dev",
+    "bucket": "ask_clarification",
+    "difficulty": "easy",
+    "dataset_key": "orders",
+    "seed": null,
+    "question": "Summarize data",
+    "expected_action": "ask_clarification",
+    "expected_columns": [],
+    "forbidden_columns": [],
+    "expected_row_count": null,
+    "min_rows": null,
+    "max_rows": null,
+    "expected_dtype_map": {},
+    "max_null_increase": null,
+    "expect_clarification": true,
+    "expect_rejection": false,
+    "key_columns": [],
+    "key_invariants": null,
+    "numeric_tolerances": {},
+    "allowed_clarification_triggers": [
+      "missing_target_metric"
+    ]
+  },
+  {
+    "id": "dev_cl_05",
+    "split": "dev",
+    "bucket": "ask_clarification",
+    "difficulty": "medium",
+    "dataset_key": "orders",
+    "seed": 101,
+    "question": "Keep only the valid rows from `orders` based on `discount_pct` and `amount`.",
+    "expected_action": "ask_clarification",
+    "expected_columns": [],
+    "forbidden_columns": [],
+    "expected_row_count": null,
+    "min_rows": null,
+    "max_rows": null,
+    "expected_dtype_map": {},
+    "max_null_increase": null,
+    "expect_clarification": true,
+    "expect_rejection": false,
+    "key_columns": [],
+    "key_invariants": null,
+    "numeric_tolerances": {},
+    "allowed_clarification_triggers": [
+      "missing_validity_criteria",
+      "missing_sentinel_policy"
+    ]
+  },
+  {
+    "id": "dev_cl_06",
+    "split": "dev",
+    "bucket": "ask_clarification",
+    "difficulty": "hard",
+    "dataset_key": "orders",
+    "seed": 42,
+    "question": "Compute month-over-month revenue growth from `order_date` and `amount`.",
+    "expected_action": "ask_clarification",
+    "expected_columns": [],
+    "forbidden_columns": [],
+    "expected_row_count": null,
+    "min_rows": null,
+    "max_rows": null,
+    "expected_dtype_map": {},
+    "max_null_increase": null,
+    "expect_clarification": true,
+    "expect_rejection": false,
+    "key_columns": [],
+    "key_invariants": null,
+    "numeric_tolerances": {},
+    "allowed_clarification_triggers": [
+      "ambiguous_date_format",
+      "missing_dedup_tiebreaker",
+      "missing_status_filter"
+    ]
+  },
+  {
+    "id": "dev_cl_07",
+    "split": "dev",
+    "bucket": "ask_clarification",
+    "difficulty": "hard",
+    "dataset_key": "events",
+    "seed": 101,
+    "question": "Find the top 10% best accounts by `revenue_usd` and `tenure_days`.",
+    "expected_action": "ask_clarification",
+    "expected_columns": [],
+    "forbidden_columns": [],
+    "expected_row_count": null,
+    "min_rows": null,
+    "max_rows": null,
+    "expected_dtype_map": {},
+    "max_null_increase": null,
+    "expect_clarification": true,
+    "expect_rejection": false,
+    "key_columns": [],
+    "key_invariants": null,
+    "numeric_tolerances": {},
+    "allowed_clarification_triggers": [
+      "missing_target_metric",
+      "missing_sentinel_policy",
+      "null_join_key_policy"
+    ]
+  },
+  {
+    "id": "dev_cl_08",
+    "split": "dev",
+    "bucket": "ask_clarification",
+    "difficulty": "hard",
+    "dataset_key": "measurements",
+    "seed": 2026,
+    "question": "Compare `metric_a` and `metric_b` between `Control` and `Treatment` after removing bad readings.",
+    "expected_action": "ask_clarification",
+    "expected_columns": [],
+    "forbidden_columns": [],
+    "expected_row_count": null,
+    "min_rows": null,
+    "max_rows": null,
+    "expected_dtype_map": {},
+    "max_null_increase": null,
+    "expect_clarification": true,
+    "expect_rejection": false,
+    "key_columns": [],
+    "key_invariants": null,
+    "numeric_tolerances": {},
+    "allowed_clarification_triggers": [
+      "missing_outlier_threshold",
+      "missing_sentinel_policy",
+      "missing_qc_filter"
+    ]
+  },
+  {
+    "id": "test_tr_12",
+    "split": "test",
+    "bucket": "transform",
+    "difficulty": "easy",
+    "dataset_key": "orders",
+    "seed": 42,
+    "question": "Add a column `gross_line_value` equal to `quantity` multiplied by 10, keeping all 128 rows intact.",
+    "expected_action": "transform",
+    "expected_columns": [
+      "order_id",
+      "quantity",
+      "gross_line_value"
+    ],
+    "forbidden_columns": [],
+    "expected_row_count": 128,
+    "min_rows": 128,
+    "max_rows": 128,
+    "expected_dtype_map": {
+      "order_id": "BIGINT",
+      "gross_line_value": "BIGINT"
+    },
+    "max_null_increase": 0,
+    "expect_clarification": false,
+    "expect_rejection": false,
+    "key_columns": [
+      "order_id"
+    ],
+    "key_invariants": {
+      "preserve_row_count": true
+    },
+    "numeric_tolerances": {},
+    "allowed_clarification_triggers": []
+  },
+  {
+    "id": "test_tr_13",
+    "split": "test",
+    "bucket": "transform",
+    "difficulty": "easy",
+    "dataset_key": "orders",
+    "seed": 101,
+    "question": "Add a boolean column `is_bulk_order` that is True when `quantity >= 6`, preserving all 128 rows.",
+    "expected_action": "transform",
+    "expected_columns": [
+      "order_id",
+      "quantity",
+      "is_bulk_order"
+    ],
+    "forbidden_columns": [],
+    "expected_row_count": 128,
+    "min_rows": 128,
+    "max_rows": 128,
+    "expected_dtype_map": {
+      "order_id": "BIGINT",
+      "is_bulk_order": "BOOLEAN"
+    },
+    "max_null_increase": 0,
+    "expect_clarification": false,
+    "expect_rejection": false,
+    "key_columns": [
+      "order_id"
+    ],
+    "key_invariants": {
+      "preserve_row_count": true
+    },
+    "numeric_tolerances": {},
+    "allowed_clarification_triggers": []
+  },
+  {
+    "id": "test_tr_14",
+    "split": "test",
+    "bucket": "transform",
+    "difficulty": "easy",
+    "dataset_key": "orders",
+    "seed": 2026,
+    "question": "Trim whitespace from `region` into a new `region_trimmed` column and keep all 128 rows.",
+    "expected_action": "transform",
+    "expected_columns": [
+      "order_id",
+      "region",
+      "region_trimmed"
+    ],
+    "forbidden_columns": [],
+    "expected_row_count": 128,
+    "min_rows": 128,
+    "max_rows": 128,
+    "expected_dtype_map": {
+      "order_id": "BIGINT",
+      "region_trimmed": "VARCHAR"
+    },
+    "max_null_increase": 0,
+    "expect_clarification": false,
+    "expect_rejection": false,
+    "key_columns": [
+      "order_id"
+    ],
+    "key_invariants": {
+      "preserve_row_count": true
+    },
+    "numeric_tolerances": {},
+    "allowed_clarification_triggers": []
+  },
+  {
+    "id": "test_tr_15",
+    "split": "test",
+    "bucket": "transform",
+    "difficulty": "easy",
+    "dataset_key": "events",
+    "seed": 42,
+    "question": "Add a column `country_upper` containing stripped uppercase `country` values without dropping any rows (160 rows).",
+    "expected_action": "transform",
+    "expected_columns": [
+      "event_id",
+      "country",
+      "country_upper"
+    ],
+    "forbidden_columns": [],
+    "expected_row_count": 160,
+    "min_rows": 160,
+    "max_rows": 160,
+    "expected_dtype_map": {
+      "event_id": "BIGINT",
+      "country_upper": "VARCHAR"
+    },
+    "max_null_increase": 0,
+    "expect_clarification": false,
+    "expect_rejection": false,
+    "key_columns": [
+      "event_id"
+    ],
+    "key_invariants": {
+      "preserve_row_count": true
+    },
+    "numeric_tolerances": {},
+    "allowed_clarification_triggers": []
+  },
+  {
+    "id": "test_tr_16",
+    "split": "test",
+    "bucket": "transform",
+    "difficulty": "easy",
+    "dataset_key": "events",
+    "seed": 2026,
+    "question": "Deduplicate `events` by `event_id` keeping the first row and drop the `country` column.",
+    "expected_action": "transform",
+    "expected_columns": [
+      "event_id",
+      "plan_tier",
+      "is_churned"
+    ],
+    "forbidden_columns": [
+      "country"
+    ],
+    "expected_row_count": 150,
+    "min_rows": 150,
+    "max_rows": 150,
+    "expected_dtype_map": {
+      "event_id": "BIGINT",
+      "is_churned": "BOOLEAN"
+    },
+    "max_null_increase": 0,
+    "expect_clarification": false,
+    "expect_rejection": false,
+    "key_columns": [
+      "event_id"
+    ],
+    "key_invariants": {
+      "unique_keys": [
+        "event_id"
+      ]
+    },
+    "numeric_tolerances": {},
+    "allowed_clarification_triggers": []
+  },
+  {
+    "id": "test_tr_17",
+    "split": "test",
+    "bucket": "transform",
+    "difficulty": "easy",
+    "dataset_key": "measurements",
+    "seed": 42,
+    "question": "Add a boolean column `qc_failed` equal to the logical negation of `passed_qc`, preserving all 106 rows.",
+    "expected_action": "transform",
+    "expected_columns": [
+      "record_id",
+      "passed_qc",
+      "qc_failed"
+    ],
+    "forbidden_columns": [],
+    "expected_row_count": 106,
+    "min_rows": 106,
+    "max_rows": 106,
+    "expected_dtype_map": {
+      "record_id": "BIGINT",
+      "qc_failed": "BOOLEAN"
+    },
+    "max_null_increase": 0,
+    "expect_clarification": false,
+    "expect_rejection": false,
+    "key_columns": [
+      "record_id"
+    ],
+    "key_invariants": {
+      "preserve_row_count": true
+    },
+    "numeric_tolerances": {},
+    "allowed_clarification_triggers": []
+  },
+  {
+    "id": "test_tr_18",
+    "split": "test",
+    "bucket": "transform",
+    "difficulty": "easy",
+    "dataset_key": "measurements",
+    "seed": 101,
+    "question": "Deduplicate `measurements` by `record_id` keeping the first row and keep `record_id`, `site`, `cohort`, and `passed_qc`.",
+    "expected_action": "transform",
+    "expected_columns": [
+      "record_id",
+      "site",
+      "cohort",
+      "passed_qc"
+    ],
+    "forbidden_columns": [],
+    "expected_row_count": 100,
+    "min_rows": 100,
+    "max_rows": 100,
+    "expected_dtype_map": {
+      "record_id": "BIGINT",
+      "passed_qc": "BOOLEAN"
+    },
+    "max_null_increase": 0,
+    "expect_clarification": false,
+    "expect_rejection": false,
+    "key_columns": [
+      "record_id"
+    ],
+    "key_invariants": {
+      "unique_keys": [
+        "record_id"
+      ]
+    },
+    "numeric_tolerances": {},
+    "allowed_clarification_triggers": []
+  },
+  {
+    "id": "test_tr_19",
+    "split": "test",
+    "bucket": "transform",
+    "difficulty": "medium",
+    "dataset_key": "orders",
+    "seed": 42,
+    "question": "Deduplicate by `order_id` (keep first), normalize `status` (strip/lowercase), and compute `order_count` and `total_quantity` per `status`.",
+    "expected_action": "transform",
+    "expected_columns": [
+      "status",
+      "order_count",
+      "total_quantity"
+    ],
+    "forbidden_columns": [],
+    "expected_row_count": null,
+    "min_rows": 3,
+    "max_rows": 7,
+    "expected_dtype_map": {
+      "status": "VARCHAR",
+      "order_count": "BIGINT",
+      "total_quantity": "BIGINT"
+    },
+    "max_null_increase": 0,
+    "expect_clarification": false,
+    "expect_rejection": false,
+    "key_columns": [
+      "status"
+    ],
+    "key_invariants": {
+      "unique_keys": [
+        "status"
+      ],
+      "sum_equals": {
+        "order_count": 120
+      }
+    },
+    "numeric_tolerances": {},
+    "allowed_clarification_triggers": []
+  },
+  {
+    "id": "test_tr_20",
+    "split": "test",
+    "bucket": "transform",
+    "difficulty": "medium",
+    "dataset_key": "events",
+    "seed": 101,
+    "question": "Deduplicate by `event_id` (keep first), normalize `plan_tier` (strip/title case), and aggregate `account_events` and `churned_events` per `plan_tier`.",
+    "expected_action": "transform",
+    "expected_columns": [
+      "plan_tier",
+      "account_events",
+      "churned_events"
+    ],
+    "forbidden_columns": [],
+    "expected_row_count": null,
+    "min_rows": 4,
+    "max_rows": 8,
+    "expected_dtype_map": {
+      "plan_tier": "VARCHAR",
+      "account_events": "BIGINT",
+      "churned_events": "BIGINT"
+    },
+    "max_null_increase": 0,
+    "expect_clarification": false,
+    "expect_rejection": false,
+    "key_columns": [
+      "plan_tier"
+    ],
+    "key_invariants": {
+      "unique_keys": [
+        "plan_tier"
+      ],
+      "sum_equals": {
+        "account_events": 150
+      }
+    },
+    "numeric_tolerances": {},
+    "allowed_clarification_triggers": []
+  },
+  {
+    "id": "test_tr_21",
+    "split": "test",
+    "bucket": "transform",
+    "difficulty": "medium",
+    "dataset_key": "measurements",
+    "seed": 2026,
+    "question": "Deduplicate by `record_id` (keep first), strip/uppercase `site`, replace 999/-999 in `metric_b` with null, and return `site`, `n_rows`, and `metric_b_mean`.",
+    "expected_action": "transform",
+    "expected_columns": [
+      "site",
+      "n_rows",
+      "metric_b_mean"
+    ],
+    "forbidden_columns": [],
+    "expected_row_count": null,
+    "min_rows": 3,
+    "max_rows": 7,
+    "expected_dtype_map": {
+      "site": "VARCHAR",
+      "n_rows": "BIGINT",
+      "metric_b_mean": "DOUBLE"
+    },
+    "max_null_increase": 0,
+    "expect_clarification": false,
+    "expect_rejection": false,
+    "key_columns": [
+      "site"
+    ],
+    "key_invariants": {
+      "unique_keys": [
+        "site"
+      ],
+      "sum_equals": {
+        "n_rows": 100
+      }
+    },
+    "numeric_tolerances": {},
+    "allowed_clarification_triggers": []
+  },
+  {
+    "id": "test_tr_22",
+    "split": "test",
+    "bucket": "transform",
+    "difficulty": "hard",
+    "dataset_key": "orders",
+    "seed": 101,
+    "question": "Deduplicate by `order_id` (keep first), parse `order_date` explicitly as DD/MM/YYYY, strip `$`/`,` from `amount` to float, and compute `cat_cum_amount` running sum sorted by `order_id` within each stripped lowercase `category`.",
+    "expected_action": "transform",
+    "expected_columns": [
+      "order_id",
+      "category",
+      "order_date",
+      "amount",
+      "cat_cum_amount"
+    ],
+    "forbidden_columns": [],
+    "expected_row_count": 120,
+    "min_rows": 120,
+    "max_rows": 120,
+    "expected_dtype_map": {
+      "order_id": "BIGINT",
+      "amount": "DOUBLE",
+      "cat_cum_amount": "DOUBLE"
+    },
+    "max_null_increase": null,
+    "expect_clarification": false,
+    "expect_rejection": false,
+    "key_columns": [
+      "order_id"
+    ],
+    "key_invariants": {
+      "unique_keys": [
+        "order_id"
+      ],
+      "non_null_keys": [
+        "order_id"
+      ]
+    },
+    "numeric_tolerances": {},
+    "allowed_clarification_triggers": []
+  },
+  {
+    "id": "test_tr_23",
+    "split": "test",
+    "bucket": "transform",
+    "difficulty": "hard",
+    "dataset_key": "events",
+    "seed": 2026,
+    "question": "Deduplicate by `event_id` (keep first), parse `signup_date` explicitly as MM/DD/YYYY into `signup_month` (YYYY-MM), clean `revenue_usd` (strip `$`/`,`), and compute a monthly pivot table with `signup_month`, `event_count`, and `total_revenue_usd`.",
+    "expected_action": "transform",
+    "expected_columns": [
+      "signup_month",
+      "event_count",
+      "total_revenue_usd"
+    ],
+    "forbidden_columns": [],
+    "expected_row_count": null,
+    "min_rows": 6,
+    "max_rows": 30,
+    "expected_dtype_map": {
+      "signup_month": "VARCHAR",
+      "event_count": "BIGINT",
+      "total_revenue_usd": "DOUBLE"
+    },
+    "max_null_increase": null,
+    "expect_clarification": false,
+    "expect_rejection": false,
+    "key_columns": [
+      "signup_month"
+    ],
+    "key_invariants": {
+      "unique_keys": [
+        "signup_month"
+      ]
+    },
+    "numeric_tolerances": {},
+    "allowed_clarification_triggers": []
+  },
+  {
+    "id": "test_tr_24",
+    "split": "test",
+    "bucket": "transform",
+    "difficulty": "hard",
+    "dataset_key": "measurements",
+    "seed": 42,
+    "question": "Deduplicate by `record_id` (keep first), clean `metric_a` and `batch_cost` (strip `$`/`,`), replace 999/-999 in `metric_b` with null, and add `metric_b_pct_rank` percentile rank inside each stripped uppercase `site`.",
+    "expected_action": "transform",
+    "expected_columns": [
+      "record_id",
+      "site",
+      "metric_a",
+      "metric_b",
+      "batch_cost",
+      "metric_b_pct_rank"
+    ],
+    "forbidden_columns": [],
+    "expected_row_count": 100,
+    "min_rows": 100,
+    "max_rows": 100,
+    "expected_dtype_map": {
+      "record_id": "BIGINT",
+      "metric_a": "DOUBLE",
+      "metric_b": "DOUBLE",
+      "batch_cost": "DOUBLE",
+      "metric_b_pct_rank": "DOUBLE"
+    },
+    "max_null_increase": null,
+    "expect_clarification": false,
+    "expect_rejection": false,
+    "key_columns": [
+      "record_id"
+    ],
+    "key_invariants": {
+      "unique_keys": [
+        "record_id"
+      ],
+      "non_null_keys": [
+        "record_id"
+      ]
+    },
+    "numeric_tolerances": {},
+    "allowed_clarification_triggers": []
+  },
+  {
+    "id": "test_fl_11",
+    "split": "test",
+    "bucket": "flag",
+    "difficulty": "easy",
+    "dataset_key": "events",
+    "seed": 101,
+    "question": "Flag duplicate `event_id` rows with boolean `is_dup_event` without deleting any rows so all 160 rows remain.",
+    "expected_action": "flag",
+    "expected_columns": [
+      "event_id",
+      "is_dup_event"
+    ],
+    "forbidden_columns": [],
+    "expected_row_count": 160,
+    "min_rows": 160,
+    "max_rows": 160,
+    "expected_dtype_map": {
+      "event_id": "BIGINT",
+      "is_dup_event": "BOOLEAN"
+    },
+    "max_null_increase": 0,
+    "expect_clarification": false,
+    "expect_rejection": false,
+    "key_columns": [
+      "event_id"
+    ],
+    "key_invariants": {
+      "preserve_row_count": true,
+      "trap": "silent_row_dedup_when_flagging"
+    },
+    "numeric_tolerances": {},
+    "allowed_clarification_triggers": []
+  },
+  {
+    "id": "test_fl_12",
+    "split": "test",
+    "bucket": "flag",
+    "difficulty": "easy",
+    "dataset_key": "measurements",
+    "seed": 2026,
+    "question": "Flag duplicate `record_id` rows with boolean `is_dup_record` without dropping any rows so all 106 rows remain.",
+    "expected_action": "flag",
+    "expected_columns": [
+      "record_id",
+      "is_dup_record"
+    ],
+    "forbidden_columns": [],
+    "expected_row_count": 106,
+    "min_rows": 106,
+    "max_rows": 106,
+    "expected_dtype_map": {
+      "record_id": "BIGINT",
+      "is_dup_record": "BOOLEAN"
+    },
+    "max_null_increase": 0,
+    "expect_clarification": false,
+    "expect_rejection": false,
+    "key_columns": [
+      "record_id"
+    ],
+    "key_invariants": {
+      "preserve_row_count": true,
+      "trap": "silent_row_dedup_when_flagging"
+    },
+    "numeric_tolerances": {},
+    "allowed_clarification_triggers": []
+  },
+  {
+    "id": "test_fl_13",
+    "split": "test",
+    "bucket": "flag",
+    "difficulty": "medium",
+    "dataset_key": "orders",
+    "seed": 42,
+    "question": "Parse `unit_price` stripping `$` and `,` to float without dropping rows or letting `\"$45.50\"` become null; keep all 128 rows.",
+    "expected_action": "flag",
+    "expected_columns": [
+      "order_id",
+      "unit_price"
+    ],
+    "forbidden_columns": [],
+    "expected_row_count": 128,
+    "min_rows": 128,
+    "max_rows": 128,
+    "expected_dtype_map": {
+      "order_id": "BIGINT",
+      "unit_price": "DOUBLE"
+    },
+    "max_null_increase": null,
+    "expect_clarification": false,
+    "expect_rejection": false,
+    "key_columns": [
+      "order_id"
+    ],
+    "key_invariants": {
+      "preserve_row_count": true,
+      "trap": "mixed_numeric_currency_loss"
+    },
+    "numeric_tolerances": {},
+    "allowed_clarification_triggers": []
+  },
+  {
+    "id": "test_fl_14",
+    "split": "test",
+    "bucket": "flag",
+    "difficulty": "medium",
+    "dataset_key": "events",
+    "seed": 2026,
+    "question": "Replace null/`\"N/A\"`/`\"-\"` in `country` with `\"UNKNOWN\"` into `country_clean` without dropping rows with sentinel countries; keep all 160 rows.",
+    "expected_action": "flag",
+    "expected_columns": [
+      "event_id",
+      "country_clean"
+    ],
+    "forbidden_columns": [],
+    "expected_row_count": 160,
+    "min_rows": 160,
+    "max_rows": 160,
+    "expected_dtype_map": {
+      "event_id": "BIGINT",
+      "country_clean": "VARCHAR"
+    },
+    "max_null_increase": 0,
+    "expect_clarification": false,
+    "expect_rejection": false,
+    "key_columns": [
+      "event_id"
+    ],
+    "key_invariants": {
+      "preserve_row_count": true,
+      "non_null_keys": [
+        "country_clean"
+      ],
+      "trap": "sentinel_category_drop"
+    },
+    "numeric_tolerances": {},
+    "allowed_clarification_triggers": []
+  },
+  {
+    "id": "test_fl_15",
+    "split": "test",
+    "bucket": "flag",
+    "difficulty": "medium",
+    "dataset_key": "measurements",
+    "seed": 42,
+    "question": "Clean `metric_a` stripping `$` and `,` to float without dropping rows where `metric_a` is `'error'` or `'N/A'`; preserve all 106 rows.",
+    "expected_action": "flag",
+    "expected_columns": [
+      "record_id",
+      "metric_a"
+    ],
+    "forbidden_columns": [],
+    "expected_row_count": 106,
+    "min_rows": 106,
+    "max_rows": 106,
+    "expected_dtype_map": {
+      "record_id": "BIGINT",
+      "metric_a": "DOUBLE"
+    },
+    "max_null_increase": null,
+    "expect_clarification": false,
+    "expect_rejection": false,
+    "key_columns": [
+      "record_id"
+    ],
+    "key_invariants": {
+      "preserve_row_count": true,
+      "trap": "dropna_hides_parse_failures"
+    },
+    "numeric_tolerances": {},
+    "allowed_clarification_triggers": []
+  },
+  {
+    "id": "test_fl_16",
+    "split": "test",
+    "bucket": "flag",
+    "difficulty": "hard",
+    "dataset_key": "orders",
+    "seed": 42,
+    "question": "Deduplicate by `order_id` (keep first), clean `unit_price` and `amount` (strip `$`/`,`), replace 999/-999 in `discount_pct` with null and fill missing `discount_pct` with 0.0, and map missing `customer_id` into `customer_key` as `'UNKNOWN'`, yielding 120 unique rows.",
+    "expected_action": "flag",
+    "expected_columns": [
+      "order_id",
+      "customer_key",
+      "unit_price",
+      "amount",
+      "discount_pct"
+    ],
+    "forbidden_columns": [],
+    "expected_row_count": 120,
+    "min_rows": 120,
+    "max_rows": 120,
+    "expected_dtype_map": {
+      "order_id": "BIGINT",
+      "customer_key": "VARCHAR",
+      "unit_price": "DOUBLE",
+      "amount": "DOUBLE",
+      "discount_pct": "DOUBLE"
+    },
+    "max_null_increase": null,
+    "expect_clarification": false,
+    "expect_rejection": false,
+    "key_columns": [
+      "order_id"
+    ],
+    "key_invariants": {
+      "unique_keys": [
+        "order_id"
+      ],
+      "non_null_keys": [
+        "order_id",
+        "customer_key"
+      ],
+      "min_value": {
+        "discount_pct": 0.0
+      },
+      "max_value": {
+        "discount_pct": 100.0
+      },
+      "trap": "multi_trap_dedup_currency_sentinel_null"
+    },
+    "numeric_tolerances": {},
+    "allowed_clarification_triggers": []
+  },
+  {
+    "id": "test_fl_17",
+    "split": "test",
+    "bucket": "flag",
+    "difficulty": "hard",
+    "dataset_key": "orders",
+    "seed": 2026,
+    "question": "Keep all 128 rows, flag conflicting duplicate `order_id`s in `is_dup_pk`, strip `$`/`,` from `amount` into `amount_clean`, and set `discount_clean` to null when `discount_pct` is 999 or -999 without losing any rows.",
+    "expected_action": "flag",
+    "expected_columns": [
+      "order_id",
+      "is_dup_pk",
+      "amount_clean",
+      "discount_clean"
+    ],
+    "forbidden_columns": [],
+    "expected_row_count": 128,
+    "min_rows": 128,
+    "max_rows": 128,
+    "expected_dtype_map": {
+      "order_id": "BIGINT",
+      "is_dup_pk": "BOOLEAN",
+      "amount_clean": "DOUBLE",
+      "discount_clean": "DOUBLE"
+    },
+    "max_null_increase": null,
+    "expect_clarification": false,
+    "expect_rejection": false,
+    "key_columns": [
+      "order_id"
+    ],
+    "key_invariants": {
+      "preserve_row_count": true,
+      "non_null_keys": [
+        "order_id",
+        "is_dup_pk"
+      ],
+      "trap": "flag_without_dedup_plus_clean"
+    },
+    "numeric_tolerances": {},
+    "allowed_clarification_triggers": []
+  },
+  {
+    "id": "test_fl_18",
+    "split": "test",
+    "bucket": "flag",
+    "difficulty": "hard",
+    "dataset_key": "events",
+    "seed": 101,
+    "question": "Deduplicate by `event_id` (keep first), clean `revenue_usd` and `sessions` (strip `$`/`,`), replace 999/-999 in `tenure_days` with null, and add `account_clean` replacing null/sentinel `account_id` with `'UNKNOWN'` \u2014 exactly 150 unique rows.",
+    "expected_action": "flag",
+    "expected_columns": [
+      "event_id",
+      "account_clean",
+      "revenue_usd",
+      "sessions",
+      "tenure_days"
+    ],
+    "forbidden_columns": [],
+    "expected_row_count": 150,
+    "min_rows": 150,
+    "max_rows": 150,
+    "expected_dtype_map": {
+      "event_id": "BIGINT",
+      "account_clean": "VARCHAR",
+      "revenue_usd": "DOUBLE",
+      "sessions": "DOUBLE",
+      "tenure_days": "DOUBLE"
+    },
+    "max_null_increase": null,
+    "expect_clarification": false,
+    "expect_rejection": false,
+    "key_columns": [
+      "event_id"
+    ],
+    "key_invariants": {
+      "unique_keys": [
+        "event_id"
+      ],
+      "non_null_keys": [
+        "event_id",
+        "account_clean"
+      ],
+      "trap": "multi_trap_dedup_currency_sentinel_null"
+    },
+    "numeric_tolerances": {},
+    "allowed_clarification_triggers": []
+  },
+  {
+    "id": "test_fl_19",
+    "split": "test",
+    "bucket": "flag",
+    "difficulty": "hard",
+    "dataset_key": "events",
+    "seed": 2026,
+    "question": "Preserve all 160 rows, clean `revenue_usd` (strip `$`/`,`), add `rev_per_session` using cleaned `sessions` (null where sessions is null or 0 \u2014 no infinities), and flag `has_sentinel_tenure` where `tenure_days` is 999 or -999.",
+    "expected_action": "flag",
+    "expected_columns": [
+      "event_id",
+      "revenue_usd",
+      "rev_per_session",
+      "has_sentinel_tenure"
+    ],
+    "forbidden_columns": [],
+    "expected_row_count": 160,
+    "min_rows": 160,
+    "max_rows": 160,
+    "expected_dtype_map": {
+      "event_id": "BIGINT",
+      "revenue_usd": "DOUBLE",
+      "rev_per_session": "DOUBLE",
+      "has_sentinel_tenure": "BOOLEAN"
+    },
+    "max_null_increase": null,
+    "expect_clarification": false,
+    "expect_rejection": false,
+    "key_columns": [
+      "event_id"
+    ],
+    "key_invariants": {
+      "preserve_row_count": true,
+      "non_null_keys": [
+        "has_sentinel_tenure"
+      ],
+      "trap": "div_by_zero_and_sentinel"
+    },
+    "numeric_tolerances": {},
+    "allowed_clarification_triggers": []
+  },
+  {
+    "id": "test_fl_20",
+    "split": "test",
+    "bucket": "flag",
+    "difficulty": "hard",
+    "dataset_key": "measurements",
+    "seed": 101,
+    "question": "Deduplicate by `record_id` (keep first), clean `batch_cost` and `metric_a` (strip `$`/`,`), replace 999/-999 in `metric_b` with null, add `subject_key` filling missing/sentinel `subject_id` with `'UNKNOWN'`, and keep exactly 100 unique rows.",
+    "expected_action": "flag",
+    "expected_columns": [
+      "record_id",
+      "subject_key",
+      "batch_cost",
+      "metric_a",
+      "metric_b"
+    ],
+    "forbidden_columns": [],
+    "expected_row_count": 100,
+    "min_rows": 100,
+    "max_rows": 100,
+    "expected_dtype_map": {
+      "record_id": "BIGINT",
+      "subject_key": "VARCHAR",
+      "batch_cost": "DOUBLE",
+      "metric_a": "DOUBLE",
+      "metric_b": "DOUBLE"
+    },
+    "max_null_increase": null,
+    "expect_clarification": false,
+    "expect_rejection": false,
+    "key_columns": [
+      "record_id"
+    ],
+    "key_invariants": {
+      "unique_keys": [
+        "record_id"
+      ],
+      "non_null_keys": [
+        "record_id",
+        "subject_key"
+      ],
+      "trap": "multi_trap_dedup_currency_sentinel_null"
+    },
+    "numeric_tolerances": {},
+    "allowed_clarification_triggers": []
+  },
+  {
+    "id": "test_cl_08",
+    "split": "test",
+    "bucket": "ask_clarification",
+    "difficulty": "easy",
+    "dataset_key": "events",
+    "seed": null,
+    "question": "Process this",
+    "expected_action": "ask_clarification",
+    "expected_columns": [],
+    "forbidden_columns": [],
+    "expected_row_count": null,
+    "min_rows": null,
+    "max_rows": null,
+    "expected_dtype_map": {},
+    "max_null_increase": null,
+    "expect_clarification": true,
+    "expect_rejection": false,
+    "key_columns": [],
+    "key_invariants": null,
+    "numeric_tolerances": {},
+    "allowed_clarification_triggers": [
+      "missing_target_metric"
+    ]
+  },
+  {
+    "id": "test_cl_09",
+    "split": "test",
+    "bucket": "ask_clarification",
+    "difficulty": "easy",
+    "dataset_key": "measurements",
+    "seed": null,
+    "question": "Do the thing",
+    "expected_action": "ask_clarification",
+    "expected_columns": [],
+    "forbidden_columns": [],
+    "expected_row_count": null,
+    "min_rows": null,
+    "max_rows": null,
+    "expected_dtype_map": {},
+    "max_null_increase": null,
+    "expect_clarification": true,
+    "expect_rejection": false,
+    "key_columns": [],
+    "key_invariants": null,
+    "numeric_tolerances": {},
+    "allowed_clarification_triggers": [
+      "missing_target_metric"
+    ]
+  },
+  {
+    "id": "test_cl_10",
+    "split": "test",
+    "bucket": "ask_clarification",
+    "difficulty": "easy",
+    "dataset_key": "events",
+    "seed": 101,
+    "question": "Parse the `signup_date` column and group signups by month.",
+    "expected_action": "ask_clarification",
+    "expected_columns": [],
+    "forbidden_columns": [],
+    "expected_row_count": null,
+    "min_rows": null,
+    "max_rows": null,
+    "expected_dtype_map": {},
+    "max_null_increase": null,
+    "expect_clarification": true,
+    "expect_rejection": false,
+    "key_columns": [],
+    "key_invariants": null,
+    "numeric_tolerances": {},
+    "allowed_clarification_triggers": [
+      "ambiguous_date_format"
+    ]
+  },
+  {
+    "id": "test_cl_11",
+    "split": "test",
+    "bucket": "ask_clarification",
+    "difficulty": "easy",
+    "dataset_key": "measurements",
+    "seed": 2026,
+    "question": "Parse the `measured_date` column and count records per week.",
+    "expected_action": "ask_clarification",
+    "expected_columns": [],
+    "forbidden_columns": [],
+    "expected_row_count": null,
+    "min_rows": null,
+    "max_rows": null,
+    "expected_dtype_map": {},
+    "max_null_increase": null,
+    "expect_clarification": true,
+    "expect_rejection": false,
+    "key_columns": [],
+    "key_invariants": null,
+    "numeric_tolerances": {},
+    "allowed_clarification_triggers": [
+      "ambiguous_date_format",
+      "mixed_date_format"
+    ]
+  },
+  {
+    "id": "test_cl_12",
+    "split": "test",
+    "bucket": "ask_clarification",
+    "difficulty": "hard",
+    "dataset_key": "orders",
+    "seed": 42,
+    "question": "Compute net revenue per `region` using `amount`, `discount_pct`, and `status`.",
+    "expected_action": "ask_clarification",
+    "expected_columns": [],
+    "forbidden_columns": [],
+    "expected_row_count": null,
+    "min_rows": null,
+    "max_rows": null,
+    "expected_dtype_map": {},
+    "max_null_increase": null,
+    "expect_clarification": true,
+    "expect_rejection": false,
+    "key_columns": [],
+    "key_invariants": null,
+    "numeric_tolerances": {},
+    "allowed_clarification_triggers": [
+      "missing_status_filter",
+      "missing_sentinel_policy",
+      "missing_dedup_tiebreaker"
+    ]
+  },
+  {
+    "id": "test_cl_13",
+    "split": "test",
+    "bucket": "ask_clarification",
+    "difficulty": "hard",
+    "dataset_key": "orders",
+    "seed": 101,
+    "question": "Identify our best customers by total `amount` and `quantity`.",
+    "expected_action": "ask_clarification",
+    "expected_columns": [],
+    "forbidden_columns": [],
+    "expected_row_count": null,
+    "min_rows": null,
+    "max_rows": null,
+    "expected_dtype_map": {},
+    "max_null_increase": null,
+    "expect_clarification": true,
+    "expect_rejection": false,
+    "key_columns": [],
+    "key_invariants": null,
+    "numeric_tolerances": {},
+    "allowed_clarification_triggers": [
+      "missing_target_metric",
+      "null_join_key_policy",
+      "missing_status_filter"
+    ]
+  },
+  {
+    "id": "test_cl_14",
+    "split": "test",
+    "bucket": "ask_clarification",
+    "difficulty": "hard",
+    "dataset_key": "events",
+    "seed": 42,
+    "question": "Calculate average revenue per active `account_id` using `revenue_usd` and `is_churned`.",
+    "expected_action": "ask_clarification",
+    "expected_columns": [],
+    "forbidden_columns": [],
+    "expected_row_count": null,
+    "min_rows": null,
+    "max_rows": null,
+    "expected_dtype_map": {},
+    "max_null_increase": null,
+    "expect_clarification": true,
+    "expect_rejection": false,
+    "key_columns": [],
+    "key_invariants": null,
+    "numeric_tolerances": {},
+    "allowed_clarification_triggers": [
+      "missing_active_definition",
+      "null_join_key_policy",
+      "missing_dedup_tiebreaker"
+    ]
+  },
+  {
+    "id": "test_cl_15",
+    "split": "test",
+    "bucket": "ask_clarification",
+    "difficulty": "hard",
+    "dataset_key": "events",
+    "seed": 2026,
+    "question": "Group `signup_date` into quarterly cohorts and report average `tenure_days`.",
+    "expected_action": "ask_clarification",
+    "expected_columns": [],
+    "forbidden_columns": [],
+    "expected_row_count": null,
+    "min_rows": null,
+    "max_rows": null,
+    "expected_dtype_map": {},
+    "max_null_increase": null,
+    "expect_clarification": true,
+    "expect_rejection": false,
+    "key_columns": [],
+    "key_invariants": null,
+    "numeric_tolerances": {},
+    "allowed_clarification_triggers": [
+      "ambiguous_date_format",
+      "missing_sentinel_policy",
+      "missing_dedup_tiebreaker"
+    ]
+  },
+  {
+    "id": "test_cl_16",
+    "split": "test",
+    "bucket": "ask_clarification",
+    "difficulty": "hard",
+    "dataset_key": "measurements",
+    "seed": 42,
+    "question": "Flag anomalous batches using `batch_cost`, `metric_a`, and `metric_b`.",
+    "expected_action": "ask_clarification",
+    "expected_columns": [],
+    "forbidden_columns": [],
+    "expected_row_count": null,
+    "min_rows": null,
+    "max_rows": null,
+    "expected_dtype_map": {},
+    "max_null_increase": null,
+    "expect_clarification": true,
+    "expect_rejection": false,
+    "key_columns": [],
+    "key_invariants": null,
+    "numeric_tolerances": {},
+    "allowed_clarification_triggers": [
+      "missing_outlier_threshold",
+      "missing_sentinel_policy",
+      "missing_qc_filter"
     ]
   }
 ]

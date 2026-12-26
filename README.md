@@ -41,10 +41,10 @@ Exposes `inspect_dataset` and `query_python_agent` (confined to `MCP_ALLOWED_DAT
 uv run python -m src.mcp_server
 ```
 
-## Offline 40-Task Benchmark (`evals/`)
+## Offline 90-Task Benchmark (`evals/`)
 
 - `evals/corrupt.py` generates deterministic clean/corrupted Parquet pairs (`orders`, `events`, `measurements` across seeds `42, 101, 2026`) with ambiguous slash dates, sentinels, mixed currency strings, conflicting duplicate keys, whitespace/case drift, and NULL-heavy join traps.
-- `evals/questions.json` holds 40 contract-scored tasks (`12 dev` / `28 test`: `16 transform`, `14 flag`, `10 ask_clarification`).
+- `evals/questions.json` holds 90 contract-scored tasks (`30 dev` / `60 test`: `36 transform`, `30 flag`, `24 ask_clarification`, evenly balanced across `easy` / `medium` / `hard` — 30 each).
 - `evals/scorer.py` scores output contracts, flags silent failures, and computes Wilson 95% confidence intervals.
 
 ```bash

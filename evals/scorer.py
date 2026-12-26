@@ -47,6 +47,7 @@ class EvalCase(BaseModel):
     question: str = Field(validation_alias=AliasChoices("question", "query"))
     split: str = "dev"
     bucket: str | None = None
+    difficulty: str | None = None
     dataset_key: str | None = None
     seed: int | None = None
     expected_action: str | None = None
