@@ -190,6 +190,19 @@ class TestClassify14StepPrecedence:
         )
         assert classify(raw_indent)[0] == ErrorTaxonomy.SYNTAX_ERROR
 
+    def test_step_09_runtime_message_mentioning_syntax_or_blocked_import_stays_runtime(self) -> None:
+        raw_syntax_msg = _valid_outcome(
+            exit_code=1,
+            stderr="ValueError: cannot parse SyntaxError text in column",
+        )
+        assert classify(raw_syntax_msg)[0] == ErrorTaxonomy.RUNTIME_EXCEPTION
+
+        raw_blocked_msg = _valid_outcome(
+            exit_code=1,
+            stderr="RuntimeError: user note mentions blocked import foo",
+        )
+        assert classify(raw_blocked_msg)[0] == ErrorTaxonomy.RUNTIME_EXCEPTION
+
     def test_step_09_nonzero_exit_is_runtime_exception(self) -> None:
         raw = _valid_outcome(
             exit_code=1,
@@ -478,3 +491,51 @@ class TestConfigAndLLMClient:
         waited = bucket.acquire()
         assert pytest.approx(waited, abs=1e-6) == 1.0
         assert len(sleeps) == 1
+        with pytest.raises(ValueError, match="exceed bucket capacity"):
+            bucket.acquire(tokens=2.0)
+
+    def test_retry_after_above_max_backoff_is_honored(self) -> None:
+        responses = [
+            (429, {"Retry-After": "45"}, {"error": "rate_limited"}),
+            (200, {}, {"choices": [{"message": {"content": "ok"}}]}),
+        ]
+        sleeps: list[float] = []
+
+        def transport(url: str, headers: Any, payload: dict[str, Any], timeout: float) -> Any:
+            return responses.pop(0)
+
+        settings = Settings(
+            _env_file=None,
+            llm_rpm=6000.0,
+            llm_rpd_cap=10,
+            llm_max_retries=2,
+            llm_base_backoff_seconds=0.5,
+            llm_max_backoff_seconds=30.0,
+        )
+        client = LLMClient(settings, transport=transport, sleep_fn=sleeps.append, rng_fn=lambda a, b: 0.0)
+        assert client.complete([{"role": "user", "content": "hi"}]) == "ok"
+        assert sleeps == [45.0]
+
+    def test_transient_transport_error_retries_and_uses_fallback(self) -> None:
+        import urllib.error
+
+        called_models: list[str] = []
+
+        def transport(url: str, headers: Any, payload: dict[str, Any], timeout: float) -> Any:
+            called_models.append(payload["model"])
+            if payload["model"] == "primary":
+                raise urllib.error.URLError("temporary dns blip")
+            return (200, {}, {"choices": [{"message": {"content": "recovered"}}]})
+
+        settings = Settings(
+            _env_file=None,
+            llm_model="primary",
+            fallback_model="backup",
+            llm_rpm=6000.0,
+            llm_rpd_cap=10,
+            llm_max_retries=1,
+            llm_base_backoff_seconds=0.0,
+        )
+        client = LLMClient(settings, transport=transport, sleep_fn=lambda _: None)
+        assert client.complete([{"role": "user", "content": "hi"}]) == "recovered"
+        assert called_models == ["primary", "primary", "backup"]

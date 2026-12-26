@@ -220,6 +220,130 @@ class TestGuardSelfHealingAndCircuitBreaker:
         assert gen_calls == 2
         assert res["retry_count"] == 1
 
+    def test_syntax_error_retries_and_self_heals(self, tmp_path: Path) -> None:
+        data = _make_dataset(tmp_path / "data.parquet")
+        engine = _make_engine(tmp_path)
+        calls = 0
+
+        def gen(state: AgentState) -> str:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return "def broken(:\n    pass\n"
+            return "result_df = df.copy()\n"
+
+        deps = PipelineDeps(
+            engine=engine,
+            interpret_fn=lambda state, prof: IntentInterpretation(
+                original_query=state["query"],
+                objective="test syntax retry",
+                requires_clarification=False,
+            ),
+            generate_fn=gen,
+        )
+        graph = build_graph(deps)
+        res = ask(graph, query="Copy df", dataset_path=str(data), caller_type="llm")
+        assert res["status"] == "succeeded"
+        assert res["retry_count"] == 1
+        assert calls == 2
+
+    def test_infra_error_retries_execute_without_regenerating(self, tmp_path: Path) -> None:
+        from unittest.mock import patch
+        from core.contracts import ErrorTaxonomy, ExecFailure, RawOutcome
+        from core.engine import ProposalResult
+
+        data = _make_dataset(tmp_path / "data.parquet")
+        engine = _make_engine(tmp_path)
+        gen_calls = 0
+        propose_calls = 0
+        real_propose = engine.propose
+
+        def flaky_propose(*args: Any, **kwargs: Any) -> ProposalResult:
+            nonlocal propose_calls
+            propose_calls += 1
+            if propose_calls == 1:
+                raw = RawOutcome(host_error="DOCKER_START_FAILED: transient")
+                fail = ExecFailure.from_classification(raw, ErrorTaxonomy.INFRA_SANDBOX_ERROR, "transient")
+                return ProposalResult(
+                    proposal_id="infra1",
+                    status="FAILED",
+                    caller_type="llm",
+                    backend_name="local_proc",
+                    capabilities=engine.capabilities,
+                    exec_failure=fail,
+                    input_sha256="a" * 64,
+                    code_sha256="b" * 64,
+                )
+            return real_propose(*args, **kwargs)
+
+        def gen(state: AgentState) -> str:
+            nonlocal gen_calls
+            gen_calls += 1
+            return "result_df = df.copy()\n"
+
+        deps = PipelineDeps(
+            engine=engine,
+            interpret_fn=lambda state, prof: IntentInterpretation(
+                original_query=state["query"],
+                objective="test infra retry",
+                requires_clarification=False,
+            ),
+            generate_fn=gen,
+        )
+        graph = build_graph(deps)
+        with patch.object(engine, "propose", side_effect=flaky_propose):
+            res = ask(graph, query="Copy df", dataset_path=str(data), caller_type="llm")
+        assert res["status"] == "succeeded"
+        assert gen_calls == 1
+        assert propose_calls == 2
+        assert res["infra_retry_count"] == 1
+
+    def test_llm_helpers_handle_wide_profiles_prose_fences_and_null_fields(self) -> None:
+        from unittest.mock import MagicMock
+        from core.profiler import ColumnProfile, DatasetProfile
+        from src.nodes import _compact_profile_for_prompt, _llm_generate, _llm_interpret
+
+        wide_cols = [
+            ColumnProfile(
+                name=f"col_{i}",
+                arrow_type="double",
+                row_count=10,
+                null_count=0,
+                non_null_count=10,
+                distinct_estimate=10,
+            )
+            for i in range(60)
+        ]
+        profile = DatasetProfile(path="wide.parquet", row_count=10, column_count=60, columns=wide_cols)
+        compact = json.loads(_compact_profile_for_prompt(profile.model_dump()))
+        assert len(compact["columns"]) == 40
+        assert compact["columns_omitted"] == 20
+
+        client = MagicMock()
+        client.complete.return_value = (
+            "Here is the plan:\n```json\n"
+            '{"objective":"sum amount","confidence":null,"requires_clarification":false}\n```'
+        )
+        intent = _llm_interpret(client, {"query": "sum amount", "caller_type": "llm"}, profile)
+        assert intent.confidence == 0.5
+        assert intent.objective == "sum amount"
+
+        client.complete.return_value = "not json at all"
+        with pytest.raises(ValueError, match="not valid JSON"):
+            _llm_interpret(client, {"query": "x", "caller_type": "llm"}, profile)
+
+        client.chat_completion.return_value = {
+            "choices": [{"message": {"content": "Sure!\n```python\nresult_df = df.copy()\n```\nDone."}}],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 2, "total_tokens": 3},
+        }
+        code, usage = _llm_generate(client, {"query": "copy", "dataset_profile": profile.model_dump(), "intent": {}})
+        assert code == "result_df = df.copy()\n"
+        assert usage["total_tokens"] == 3
+
+        client.chat_completion.return_value = {"choices": [{"message": {"content": None}}], "usage": {}}
+        code_none, _ = _llm_generate(client, {"query": "copy", "dataset_profile": {}, "intent": {}})
+        assert code_none == ""
+
     def test_max_retries_three_for_distinct_errors(self, tmp_path: Path) -> None:
         data = _make_dataset(tmp_path / "data.parquet")
         engine = _make_engine(tmp_path)
@@ -256,20 +380,20 @@ class TestMCPServerExposure:
             engine=engine,
             generate_fn=lambda state: "result_df = df.copy()\n",
         )
-        server = create_mcp_server(deps)
+        server = create_mcp_server(deps, allowed_data_root=tmp_path)
 
         tools = asyncio.run(server.list_tools())
         tool_map = {t.name: t for t in tools}
-        assert set(tool_map.keys()) == {"inspect_dataset", "query_pandas_agent"}
+        assert set(tool_map.keys()) == {"inspect_dataset", "query_python_agent"}
 
-        q_props = tool_map["query_pandas_agent"].input_schema.get("properties", {})
+        q_props = tool_map["query_python_agent"].input_schema.get("properties", {})
         forbidden_params = {"pre_approved", "trust_generated_code", "approve", "caller_type", "override"}
         assert forbidden_params.isdisjoint(q_props.keys())
 
         # Ambiguous query via MCP must return non-blocking ClarificationRequired locked to caller_type="llm"
         result = asyncio.run(
             server.call_tool(
-                "query_pandas_agent",
+                "query_python_agent",
                 {"query": "Parse date column", "dataset_path": str(data)},
             )
         )
@@ -279,7 +403,7 @@ class TestMCPServerExposure:
         assert payload["status"] == "needs_clarification"
         assert payload["clarification_required"] is not None
 
-        # inspect_dataset returns host-derived profile
+        # inspect_dataset returns host-derived profile and enforces bounds + root confinement
         inspect_res = asyncio.run(
             server.call_tool("inspect_dataset", {"dataset_path": str(data), "top_k": 2, "sample_rows": 2})
         )
@@ -287,6 +411,19 @@ class TestMCPServerExposure:
         inspect_payload = inspect_res.structured_content or json.loads(inspect_res.content[0].text)
         assert inspect_payload["row_count"] == 3
         assert inspect_payload["column_count"] == 3
+
+        from src.mcp_server import _validate_dataset_path
+
+        with pytest.raises(ValueError, match="allowed root"):
+            _validate_dataset_path("/etc/passwd", tmp_path.resolve())
+        with pytest.raises(Exception, match="Error executing tool inspect_dataset"):
+            asyncio.run(
+                server.call_tool("inspect_dataset", {"dataset_path": "/etc/passwd"})
+            )
+        with pytest.raises(Exception, match="Error executing tool inspect_dataset"):
+            asyncio.run(
+                server.call_tool("inspect_dataset", {"dataset_path": str(data), "top_k": 999})
+            )
 
 
 class TestEvalsScorerAndAblation:

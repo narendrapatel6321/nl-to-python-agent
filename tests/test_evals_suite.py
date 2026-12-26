@@ -143,7 +143,6 @@ class TestQuestionsBenchmarkSchema:
             "dataset_key",
             "seed",
             "question",
-            "query",
             "expected_action",
             "expected_columns",
             "forbidden_columns",
@@ -158,11 +157,14 @@ class TestQuestionsBenchmarkSchema:
         for item in raw:
             missing = required_keys - set(item.keys())
             assert not missing, f"Task {item.get('id')} missing keys: {missing}"
+            assert "query" not in item, f"Task {item.get('id')} should not duplicate 'query'"
             assert item["dataset_key"] in DATASET_SPECS
             assert item["seed"] is None or isinstance(item["seed"], int)
             assert item["question"].strip() != ""
-            assert item["query"] == item["question"]
             assert item["expected_action"] == item["bucket"]
+
+            if item["id"] == "test_fl_04":
+                assert item["max_null_increase"] is None
 
             if item["bucket"] == "ask_clarification":
                 assert item["expect_clarification"] is True
@@ -279,3 +281,99 @@ class TestScorerAcrossAllBuckets:
         assert summary.total_cases == 2
         assert summary.pass_at_1.count == 1
         assert summary.silent_failure_rate.count == 1
+
+    def test_test_fl_04_allows_coerced_nulls_in_added_columns(self) -> None:
+        raw = _load_raw_questions()
+        item = next(x for x in raw if x["id"] == "test_fl_04")
+        case = EvalCase.model_validate(item)
+        res = _mock_result_for_case(
+            case,
+            status="succeeded",
+            after_row_count=128,
+            columns_and_dtypes={
+                "order_id": "BIGINT",
+                "quantity": "BIGINT",
+                "unit_price_clean": "DOUBLE",
+                "line_subtotal": "DOUBLE",
+            },
+            new_nulls_by_col={"unit_price_clean": 6, "line_subtotal": 6},
+        )
+        score = score_case(case, res)
+        assert score.passed is True
+        assert score.silent_failure is False
+
+    def test_scorer_enforces_key_invariants_and_numeric_tolerances(self, tmp_path: Path) -> None:
+        out_pq = tmp_path / "out.parquet"
+        ref_pq = tmp_path / "ref.parquet"
+        pd.DataFrame({"id": [1, 1], "val": [10.0, 25.0]}).to_parquet(out_pq, index=False)
+        pd.DataFrame({"id": [1, 2], "val": [10.0, 20.0]}).to_parquet(ref_pq, index=False)
+
+        case = EvalCase(
+            id="inv_1",
+            question="Check invariants",
+            expected_columns=["id", "val"],
+            key_invariants={"unique_keys": ["id"], "max_value": {"val": 22.0}, "sum_equals": {"val": 30.0}},
+            numeric_tolerances={"val": {"abs_tol": 0.5, "rel_tol": 0.0}},
+        )
+        res = _mock_result_for_case(
+            case,
+            status="succeeded",
+            after_row_count=2,
+            columns_and_dtypes={"id": "BIGINT", "val": "DOUBLE"},
+        )
+        sc = score_case(case, res, output_path=out_pq, reference_path=ref_pq)
+        assert sc.passed is False
+        assert sc.silent_failure is True
+        assert any("duplicate row" in r for r in sc.reasons)
+        assert any("exceeds allowed 22.0" in r for r in sc.reasons)
+        assert any("sum 35.0 != expected 30.0" in r for r in sc.reasons)
+        assert any("exceeded tolerance" in r for r in sc.reasons)
+
+    def test_run_ablation_dispatches_multiple_datasets(self, tmp_path: Path) -> None:
+        from backends.local_proc import LocalProcBackend
+        from core.engine import SandboxEngine
+        from evals.run_ablation import run_ablation
+        from src.nodes import PipelineDeps
+
+        q_file = tmp_path / "multi.json"
+        q_file.write_text(
+            json.dumps(
+                [
+                    {
+                        "id": "m1",
+                        "split": "dev",
+                        "dataset_key": "orders",
+                        "seed": 42,
+                        "question": "Copy orders",
+                        "expected_columns": ["order_id"],
+                        "expected_row_count": 128,
+                    },
+                    {
+                        "id": "m2",
+                        "split": "dev",
+                        "dataset_key": "events",
+                        "seed": 42,
+                        "question": "Copy events",
+                        "expected_columns": ["event_id"],
+                        "expected_row_count": 160,
+                    },
+                ]
+            ),
+            encoding="utf-8",
+        )
+        engine = SandboxEngine(LocalProcBackend(), tmp_path / "ws", trust_generated_code=True)
+        deps = PipelineDeps(
+            engine=engine,
+            generate_fn=lambda state: "result_df = df.copy()\n",
+        )
+        metrics, scores = run_ablation(
+            questions_path=q_file,
+            data_dir=tmp_path / "data",
+            split="dev",
+            deps=deps,
+        )
+        assert metrics.total_cases == 2
+        assert metrics.pass_at_1.count == 2
+        assert (tmp_path / "data" / "orders_seed42_corrupted.parquet").exists()
+        assert (tmp_path / "data" / "events_seed42_corrupted.parquet").exists()
+        assert all(s.passed for s in scores)

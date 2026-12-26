@@ -3,14 +3,15 @@
 from __future__ import annotations
 
 import sqlite3
+import subprocess
 from pathlib import Path
+from unittest.mock import patch
 
 import pandas as pd
 import pytest
 
 from backends.docker_backend import DockerBackend
-from backends.e2b_stub import E2BBackendStub
-from backends.local_proc import LocalProcBackend, sha256_file
+from backends.local_proc import LocalProcBackend
 from core.contracts import (
     ErrorTaxonomy,
     ExecutionLimits,
@@ -19,6 +20,7 @@ from core.contracts import (
 )
 from core.diff_engine import diff_parquet
 from core.engine import SandboxEngine
+from core.fs_utils import dtype_matches, sha256_file
 from core.profiler import mask_value_shape, profile_parquet
 
 
@@ -39,7 +41,17 @@ class TestLocalProcBackend:
     def test_conforms_to_sandbox_backend_protocol(self) -> None:
         assert isinstance(LocalProcBackend(), SandboxBackend)
         assert isinstance(DockerBackend(), SandboxBackend)
-        assert isinstance(E2BBackendStub(), SandboxBackend)
+
+    def test_probe_fails_closed_when_canaries_crash(self) -> None:
+        backend = LocalProcBackend()
+        with patch.object(backend, "_run_canary_command", side_effect=OSError("spawn failed")):
+            caps = backend.probe()
+        assert caps.network_blocked is False
+        assert caps.fs_read_isolated is False
+        assert caps.fs_write_isolated is False
+        assert caps.same_uid_as_host is True
+        assert caps.untrusted_code_safe is False
+        assert len(caps.probe_errors) >= 3
 
     def test_probe_reports_untrusted_code_safe_false(self) -> None:
         backend = LocalProcBackend()
@@ -222,6 +234,58 @@ class TestSandboxEngineAndLedger:
         assert prop.exec_failure is not None
         assert prop.exec_failure.error_type == ErrorTaxonomy.DISALLOWED_OPERATION
 
+    def test_propose_rejects_missing_parent_snapshot(self, tmp_path: Path) -> None:
+        input_pq = _write_sample_parquet(tmp_path / "step_0.parquet")
+        engine = SandboxEngine(LocalProcBackend(), tmp_path / "ws", trust_generated_code=True)
+        with pytest.raises(KeyError, match="Parent snapshot not found"):
+            engine.propose("result_df = df.copy()\n", input_pq, parent_snapshot_id="step_999")
+
+    def test_diff_failure_cleans_job_dir_and_records_failed(self, tmp_path: Path) -> None:
+        input_pq = _write_sample_parquet(tmp_path / "step_0.parquet")
+        engine = SandboxEngine(LocalProcBackend(), tmp_path / "ws", trust_generated_code=True)
+        with patch("core.engine.diff_parquet", side_effect=RuntimeError("duckdb boom")):
+            prop = engine.propose("result_df = df.copy()\n", input_pq)
+        assert prop.status == "FAILED"
+        assert prop.exec_failure is not None
+        assert prop.exec_failure.error_type == ErrorTaxonomy.INFRA_SANDBOX_ERROR
+        assert "DIFF_ENGINE_FAILED" in prop.exec_failure.message
+        job_dir = engine.workspace_dir / "staging" / prop.proposal_id
+        assert not job_dir.exists()
+        assert engine.get_proposal(prop.proposal_id)["status"] == "FAILED"
+
+    def test_commit_cleans_replaced_snapshot_on_db_error(self, tmp_path: Path) -> None:
+        input_pq = _write_sample_parquet(tmp_path / "step_0.parquet")
+        engine = SandboxEngine(LocalProcBackend(), tmp_path / "ws", trust_generated_code=True)
+        prop = engine.propose("result_df = df.copy()\n", input_pq)
+        assert prop.status == "STAGED"
+
+        real_connect = engine._connect
+
+        class _FailingConn:
+            def __init__(self, inner) -> None:
+                self._inner = inner
+
+            def execute(self, sql: str, params=()):
+                if "UPDATE proposals SET status = 'COMMITTED'" in sql:
+                    raise sqlite3.OperationalError("simulated disk full")
+                return self._inner.execute(sql, params)
+
+            def commit(self) -> None:
+                self._inner.commit()
+
+            def rollback(self) -> None:
+                self._inner.rollback()
+
+            def close(self) -> None:
+                self._inner.close()
+
+        with patch.object(engine, "_connect", side_effect=lambda: _FailingConn(real_connect())):
+            with pytest.raises(sqlite3.OperationalError, match="simulated disk full"):
+                engine.commit(prop.proposal_id, expected_sha256=prop.staged_sha256)
+
+        assert engine.list_snapshots() == []
+        assert list((engine.workspace_dir / "snapshots").glob("step_*.parquet")) == []
+
 
 class TestProfilerAndDiffEngine:
     def test_profiler_extracts_sentinels_shapes_and_samples(self, tmp_path: Path) -> None:
@@ -261,12 +325,73 @@ class TestProfilerAndDiffEngine:
         assert val_diff.new_nulls_introduced == 1
         assert len(report.worst_case_samples) == 2
 
-    def test_e2b_stub_raises_not_implemented(self, tmp_path: Path) -> None:
-        stub = E2BBackendStub()
-        with pytest.raises(NotImplementedError):
-            stub.probe()
-        with pytest.raises(NotImplementedError):
-            stub.execute("pass", tmp_path / "in.parquet", tmp_path / "job", ExecutionLimits())
+    def test_diff_engine_duplicate_keys_no_fanout_and_numeric_order(self, tmp_path: Path) -> None:
+        before = tmp_path / "before_dup.parquet"
+        after = tmp_path / "after_dup.parquet"
+        pd.DataFrame({"k": [1, 1, 2], "v": [10.0, 20.0, 30.0]}).to_parquet(before, index=False)
+        pd.DataFrame({"k": [1, 1, 2], "v": [10.0, 25.0, 35.0]}).to_parquet(after, index=False)
+        report = diff_parquet(before, after, key_columns=["k"])
+        assert report.matched_rows == 3
+        assert report.rows_added == 0
+        assert report.rows_removed == 0
+        v_diff = next(cd for cd in report.column_diffs if cd.column == "v")
+        assert v_diff.changed_cells == 2
+
+        b2 = tmp_path / "b2.parquet"
+        a2 = tmp_path / "a2.parquet"
+        pd.DataFrame({"v": list(range(12))}).to_parquet(b2, index=False)
+        pd.DataFrame({"v": [x + 1 for x in range(12)]}).to_parquet(a2, index=False)
+        unkeyed = diff_parquet(b2, a2, max_sample_diffs=12)
+        assert [s.row_key for s in unkeyed.worst_case_samples[:3]] == ["1", "2", "3"]
+
+    def test_dtype_matches_exact_families(self) -> None:
+        assert dtype_matches("INT", "BIGINT") is True
+        assert dtype_matches("INT", "INTEGER") is True
+        assert dtype_matches("INT", "INTERVAL") is False
+        assert dtype_matches("INT", "UINT8") is False
+        assert dtype_matches("DOUBLE", "DOUBLE") is True
+        assert dtype_matches("VARCHAR", "VARCHAR") is True
+
+    def test_docker_backend_mocked_probe_cancel_and_reap(self, tmp_path: Path) -> None:
+        docker = DockerBackend()
+        assert docker.image == "nl-to-python-agent-sandbox:latest"
+
+        # Probe falls back to memory_cap_kind="none" when ephemeral commands fail
+        with patch.object(docker, "docker_available", return_value=True), patch.object(
+            docker, "_run_ephemeral_command", return_value=(1, "", "boom", False, 0)
+        ):
+            caps = docker.probe()
+        assert caps.memory_cap_kind == "none"
+        assert caps.untrusted_code_safe is False
+
+        # Pre-cancelling a job before container creation returns cancelled=True
+        input_pq = _write_sample_parquet(tmp_path / "in.parquet")
+        docker.cancel("job-precancel")
+        with patch.object(docker, "docker_available", return_value=True):
+            raw = docker.execute(
+                "result_df = df\n",
+                input_pq,
+                tmp_path / "job_dir",
+                ExecutionLimits(timeout_seconds=5.0),
+                job_id="job-precancel",
+            )
+        assert raw.cancelled is True
+
+        # reap_orphans removes labeled containers
+        removed: list[list[str]] = []
+
+        def fake_run(args: list[str], *, timeout: float = 30.0):
+            removed.append(args)
+            if args[:2] == ["ps", "-aq"]:
+                return subprocess.CompletedProcess(args, 0, stdout="cid1\ncid2\n", stderr="")
+            return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+
+        with patch.object(docker, "docker_available", return_value=True), patch.object(
+            docker, "_run_docker", side_effect=fake_run
+        ):
+            assert docker.reap_orphans() == 2
+        assert ["rm", "-f", "cid1"] in removed
+        assert ["rm", "-f", "cid2"] in removed
 
     def test_docker_backend_flags_and_optional_probe(self, tmp_path: Path) -> None:
         docker = DockerBackend()

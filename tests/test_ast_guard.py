@@ -117,14 +117,21 @@ class TestBlockedCallsAndAttributes:
             "exec('x = 1')",
             "__import__('os')",
             "compile('1', '<x>', 'eval')",
+            "type('X', (), {})",
             "fn = open\nfn('/etc/passwd')",
             "runner = eval\nrunner('1+1')",
             "imp = __import__\nimp('subprocess')",
             "pd.eval('1 + 1')",
             "df.eval('a + b')",
+            "df.query('a > 1')",
             "pd.read_pickle('evil.pkl')",
             "df.to_pickle('out.pkl')",
+            "pd.read_csv('/etc/passwd')",
+            "df.to_csv('/tmp/out.csv')",
+            "np.load('evil.npy', allow_pickle=True)",
+            "plt.savefig('/tmp/plot.png')",
             "x = ().__class__.__base__.__subclasses__()",
+            "g = (x for x in [1])\nf = g.gi_frame.f_globals",
             "import pandas as pd\npd.__builtins__",
         ],
     )
@@ -134,6 +141,11 @@ class TestBlockedCallsAndAttributes:
         assert len(res.violations) >= 1
         with pytest.raises(DisallowedOperationError):
             assert_code_safe(code)
+
+    def test_local_assignment_with_blocked_name_allowed(self) -> None:
+        res = check_code("open = False\ninput = 1\nresult_df = df.copy()\n")
+        assert res.allowed is True
+        assert res.violations == []
 
 
 class TestSyntaxErrorHandling:
