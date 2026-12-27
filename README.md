@@ -16,7 +16,7 @@ Running raw `exec()` on generated Pandas code fails in two expensive ways:
 ![Architecture](architecture.svg)
 
 - **Zero-LLM CLI (`src/cli.py`):** exposes `nl2py inspect-data` and `nl2py run-python --code -` (stdin), returning the unified JSON envelope (`status`: `ok | failed | error | clarification_required`, exit code `0` for `ok`/`clarification_required` and `1` for `failed`/`error`).
-- **Defense-in-depth guardrails (`core/ast_guard.py`, `backends/runner.py`):** strict import allowlist (`pandas`, `numpy`, `scipy`, `math`, `statistics`, `matplotlib`), blocked reflection/`str.format`/filesystem methods, restricted runtime `__builtins__` + import hook, and `OUTPUT_DIR`-confined `savefig` wrappers (preserving `io.BytesIO`).
+- **Defense-in-depth guardrails (`core/ast_guard.py`, `backends/runner.py`):** strict import allowlist (`pandas`, `numpy`, `scipy`, `math`, `statistics`, `matplotlib`, `datetime`, `re`, `sklearn`, `statsmodels`, with `sklearn.datasets`/`externals`, `statsmodels.datasets`, and `joblib` blocked), blocked reflection/`str.format`/filesystem methods, restricted runtime `__builtins__` + import hook, and `OUTPUT_DIR`-confined `savefig` wrappers (preserving `io.BytesIO`).
 - **Execution plane (`backends/`):** secret-free subprocess/container isolation, bounded stdout/stderr streaming (`truncated=true` when capped), POSIX `RLIMIT_CORE=0` / `RLIMIT_FSIZE`, process-group kill, `psutil` RSS watchdog, and canary-probed `SandboxCapabilities`:
   - `LocalProcBackend` — copy isolation, read-only input, SHA-256 immutability check (`untrusted_code_safe = False`; requires `--allow-local-exec` / `TRUST_GENERATED_CODE=true`).
   - `DockerBackend` — hardened container (`--network=none`, `--read-only`, `--cap-drop=ALL`, `--security-opt=no-new-privileges`, cgroup memory/PID caps, non-root `65534:65534`).
@@ -30,6 +30,7 @@ uv sync
 
 # Optional extras:
 #   uv sync --extra agent   # LangGraph + DuckDB diff engine
+#   uv sync --extra ml      # scikit-learn + statsmodels for ML/stats analysis
 #   uv sync --extra mcp     # Stdio MCP server (pins cryptography<49 on Intel macOS)
 #   uv sync --extra eval    # Evaluation & test suite
 ```
@@ -107,9 +108,19 @@ Evaluated on the **frozen 60-task `test` split** (`gemini-3.5-flash-lite`, `--de
 - **By bucket (`test`):** `transform` **95.8%** (23/24) · `ask_clarification` **87.5%** (14/16) · `flag` **75.0%** (15/20).
 - **By difficulty (`test`):** `easy` **95.0%** (19/20) · `medium` **90.0%** (18/20) · `hard` **75.0%** (15/20).
 
-### 2. InfiAgent-DABench Harness (`evals/dabench.py`)
+### 2. InfiAgent-DABench (`evals/dabench.py`)
 
-Resume-safe JSONL harness with `--delay`, optional `--with-interpret`, `@key[value]` + structured `result` extraction, Wilson 95% CI, error rate, repair recovery rate, and failure-category breakdown. Only non-`api_error` records are appended to the output JSONL, and summaries count the latest verdict per `question_id`.
+Evaluated on the full **257-question InfiAgent-DABench** dataset (`gemini-3.5-flash-lite`, `--delay 7.5`, strict 6-library baseline allowlist prior to adding optional `sklearn`/`statsmodels`/`re`/`datetime`):
+
+| Questions | Correct | `exec_accuracy` | 95% Wilson CI | Guard-Admitted Accuracy | Error Rate (`disallowed_operation`) | `wrong_answer` | Repair Recovery | Mean Latency | Total Tokens |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| **257** *(0 API errors)* | **210** | **81.7%** (210/257) | **76.5%–86.0%** | **90.1%** (210/233) | **9.3%** (24/257) | **8.9%** (23/257) | **100.0%** (4/4) | **3.85s** | **1,020,565** |
+
+- **Zero runtime/format failures:** `0` syntax errors, `0` runtime exceptions, `0` timeouts, `0` missing answers, `0` API errors.
+- **Breakdown of the 24 `disallowed_operation` blocks:** `17` `sklearn` ML tasks, `3` bare `object` dtype refs (`astype(object)` / `select_dtypes(include=object)`), `1` `statsmodels.api`, `1` `re` + `datetime`, `1` `.to_csv()`, `1` `time`.
+- **Follow-up update:** `datetime`, `re`, `sklearn`, and `statsmodels` (blocking `datasets`, `externals`, `joblib`, `get_rdataset`) are now allowed with `scikit-learn`/`statsmodels` under the optional `ml` extra, and `_llm_generate` explicitly instructs using `'object'` string. *(Re-run of the 24 previously blocked cases pending — numbers above reflect the unmodified strict 6-library run.)*
+
+Resume-safe JSONL harness with `--delay`, optional `--with-interpret`, `@key[value]` + structured `result` extraction, Wilson 95% CI, error rate, repair recovery rate, and failure-category breakdown:
 
 ```bash
 uv run python -m evals.dabench \
@@ -118,7 +129,7 @@ uv run python -m evals.dabench \
   --tables-dir evals/data/dabench/da-dev-tables \
   --output evals/results/dabench.jsonl \
   --summary evals/results/dabench_summary.json \
-  --delay 8.0 \
+  --delay 7.5 \
   --trust-generated-code
 ```
 
@@ -127,7 +138,7 @@ uv run python -m evals.dabench \
 - `LocalProcBackend` is not an OS sandbox (`untrusted_code_safe = False`; runs as host UID without network/mount namespaces).
 - `DockerBackend` requires a running Docker daemon.
 - Static AST checks and restricted builtins are defense-in-depth, not isolation; containers enforce hard cgroup CPU/memory/PID/filesystem bounds.
-- InfiAgent-DABench live baseline requires downloading the official dataset into `evals/data/dabench/` and configuring `LLM_API_KEY` (or `LLM_API_KEYS`) in `.env`.
+- InfiAgent-DABench numbers above were measured on the strict 6-library allowlist; the optional `ml` extra (`scikit-learn`, `statsmodels`) is not yet re-benchmarked on the 24 previously blocked tasks.
 
 ## Repository
 
