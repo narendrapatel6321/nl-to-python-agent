@@ -29,6 +29,8 @@ def load_dataframe(
     keep_default_na: bool = True,
 ) -> pd.DataFrame:
     """Load a regular data file via O_NOFOLLOW into a Pandas DataFrame."""
+    if nrows is not None and nrows < 0:
+        raise ValueError("nrows must be >= 0")
     file_path = Path(path)
     fmt = detect_format(file_path)
     fd = open_regular_file_nofollow(file_path)
@@ -64,16 +66,16 @@ def table_summary_from_df(
         "columns": [
             {
                 "name": str(col),
-                "dtype": str(df[col].dtype),
-                "null_count": int(df[col].isna().sum()),
+                "dtype": str(df.iloc[:, idx].dtype),
+                "null_count": int(df.iloc[:, idx].isna().sum()),
             }
-            for col in df.columns
+            for idx, col in enumerate(df.columns)
         ],
     }
 
 
 def file_fingerprint(path: Path | str) -> str:
     """Return a cheap stat-based fingerprint for stale-profile detection."""
-    p = Path(path)
-    st = os.lstat(p)
-    return f"{p.resolve()}|{st.st_size}|{st.st_mtime_ns}"
+    resolved = Path(path).resolve()
+    st = os.stat(resolved)
+    return f"{resolved}|{st.st_size}|{st.st_mtime_ns}"

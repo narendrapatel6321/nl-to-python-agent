@@ -13,7 +13,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from backends.local_proc import _collect_artifacts, _read_stream_bounded, inspect_output_parquet
+from backends.local_proc import _collect_artifacts, _read_stream_bounded, inspect_output_parquet, read_result_json
 from backends.runner import RUNNER_TEMPLATE
 from core.contracts import ExecutionLimits, RawOutcome, SandboxCapabilities
 from core.fs_utils import make_writable_tree, sha256_file
@@ -86,11 +86,17 @@ class DockerBackend:
             "--read-only",
             "--cap-drop=ALL",
             "--security-opt=no-new-privileges",
+            "--log-opt",
+            "max-size=10m",
+            "--ulimit",
+            "core=0",
+            "--ulimit",
+            f"fsize={max(50 * 1024 * 1024, limits.max_output_bytes)}",
             f"--pids-limit={limits.max_pids}",
             f"--memory={limits.memory_limit_bytes}",
             f"--memory-swap={limits.memory_limit_bytes}",
             "--tmpfs",
-            f"/tmp:rw,noexec,nosuid,size={limits.max_tmpfs_bytes}",
+            f"/tmp:rw,noexec,nosuid,nodev,size={limits.max_tmpfs_bytes}",
             "--user",
             self._user,
             "--label",
@@ -100,11 +106,23 @@ class DockerBackend:
             "-e",
             "PYTHONDONTWRITEBYTECODE=1",
             "-e",
+            "PYTHONNOUSERSITE=1",
+            "-e",
             "MPLBACKEND=Agg",
             "-e",
             "MPLCONFIGDIR=/tmp/mpl",
             "-e",
+            "TMPDIR=/tmp",
+            "-e",
             "HOME=/tmp",
+            "-e",
+            "OPENBLAS_NUM_THREADS=1",
+            "-e",
+            "OMP_NUM_THREADS=1",
+            "-e",
+            "MKL_NUM_THREADS=1",
+            "-e",
+            "NUMEXPR_NUM_THREADS=1",
             "-v",
             f"{in_dir.resolve()}:/input:ro",
             "-v",
@@ -145,7 +163,9 @@ class DockerBackend:
             if create_res.returncode != 0:
                 return create_res.returncode, create_res.stdout, create_res.stderr, False, 0
             container_id = create_res.stdout.strip()
-            self._run_docker(["start", container_id], timeout=timeout)
+            start_res = self._run_docker(["start", container_id], timeout=timeout)
+            if start_res.returncode != 0:
+                return start_res.returncode, start_res.stdout, start_res.stderr, False, 0
             wait_res = self._run_docker(["wait", container_id], timeout=timeout)
             exit_code = int(wait_res.stdout.strip()) if wait_res.returncode == 0 and wait_res.stdout.strip().isdigit() else 1
             logs_res = self._run_docker(["logs", container_id], timeout=timeout)
@@ -153,7 +173,10 @@ class DockerBackend:
             oom_killed = False
             memory_limit = 0
             if inspect_res.returncode == 0:
-                data = json.loads(inspect_res.stdout)
+                try:
+                    data = json.loads(inspect_res.stdout)
+                except (ValueError, json.JSONDecodeError):
+                    data = None
                 if data and isinstance(data, list):
                     oom_killed = bool(data[0].get("State", {}).get("OOMKilled", False))
                     memory_limit = int(data[0].get("HostConfig", {}).get("Memory", 0) or 0)
@@ -314,6 +337,7 @@ class DockerBackend:
         result_json_path = out_dir / "result.json"
 
         copied_extras: dict[str, str] = {}
+        extra_checks: list[tuple[Path, str]] = []
         try:
             src_hash_before = sha256_file(input_parquet_path)
             shutil.copyfile(input_parquet_path, copied_input)
@@ -321,17 +345,21 @@ class DockerBackend:
                 raise RuntimeError("Copied input SHA-256 mismatch")
             if extra_inputs:
                 for idx, (label, extra_src) in enumerate(extra_inputs.items()):
-                    ext = Path(extra_src).suffix.lower() or ".csv"
+                    resolved_extra = Path(extra_src).resolve()
+                    ext = resolved_extra.suffix.lower() or ".csv"
                     dst_name = f"extra_{idx}{ext}"
                     dst_extra = in_dir / dst_name
-                    ehash = sha256_file(Path(extra_src))
-                    shutil.copyfile(Path(extra_src), dst_extra)
+                    ehash = sha256_file(resolved_extra)
+                    shutil.copyfile(resolved_extra, dst_extra)
                     if sha256_file(dst_extra) != ehash:
                         raise RuntimeError(f"Copied extra input SHA-256 mismatch: {label}")
                     copied_extras[label] = f"/input/{dst_name}"
+                    extra_checks.append((resolved_extra, ehash))
             runner_path.write_text(RUNNER_TEMPLATE, encoding="utf-8")
             code_path.write_text(code, encoding="utf-8")
         except Exception as exc:
+            with self._lock:
+                self._cancelled_jobs.discard(active_job_id)
             return RawOutcome(
                 host_error=f"INPUT_PREP_FAILED: {exc}",
                 duration_seconds=time.monotonic() - start_time,
@@ -441,14 +469,14 @@ class DockerBackend:
                 stderr=subprocess.PIPE,
                 text=False,
             )
-            out_box: list[tuple[str, bool]] = [("", False)]
-            err_box: list[tuple[str, bool]] = [("", False)]
+            out_state: dict[str, Any] = {"buf": bytearray(), "truncated": False}
+            err_state: dict[str, Any] = {"buf": bytearray(), "truncated": False}
             t_out = threading.Thread(
-                target=lambda: out_box.__setitem__(0, _read_stream_bounded(logs_proc.stdout, limits.max_stdio_bytes)),
+                target=lambda: _read_stream_bounded(logs_proc.stdout, limits.max_stdio_bytes, keep_tail=False, out_state=out_state),
                 daemon=True,
             )
             t_err = threading.Thread(
-                target=lambda: err_box.__setitem__(0, _read_stream_bounded(logs_proc.stderr, limits.max_stdio_bytes)),
+                target=lambda: _read_stream_bounded(logs_proc.stderr, limits.max_stdio_bytes, keep_tail=True, out_state=err_state),
                 daemon=True,
             )
             t_out.start()
@@ -460,8 +488,10 @@ class DockerBackend:
                 logs_proc.wait(timeout=5.0)
             t_out.join(timeout=2.0)
             t_err.join(timeout=2.0)
-            stdout, stdout_truncated = out_box[0]
-            stderr, stderr_truncated = err_box[0]
+            stdout = bytes(out_state["buf"]).decode("utf-8", errors="replace")
+            stdout_truncated = bool(out_state["truncated"])
+            stderr = bytes(err_state["buf"]).decode("utf-8", errors="replace")
+            stderr_truncated = bool(err_state["truncated"])
 
             inspect_res = self._run_docker(["inspect", container_id], timeout=15.0)
             if inspect_res.returncode == 0:
@@ -497,11 +527,14 @@ class DockerBackend:
 
         duration = time.monotonic() - start_time
         try:
-            if sha256_file(input_parquet_path) != src_hash_before:
+            extras_mutated = any(sha256_file(esrc) != ehash for esrc, ehash in extra_checks)
+            if sha256_file(input_parquet_path) != src_hash_before or extras_mutated:
                 return RawOutcome(
                     host_error="INPUT_MUTATED",
                     stdout=stdout,
                     stderr=stderr,
+                    stdout_truncated=stdout_truncated,
+                    stderr_truncated=stderr_truncated,
                     exit_code=exit_code,
                     duration_seconds=duration,
                 )
@@ -510,28 +543,17 @@ class DockerBackend:
                 host_error=f"INPUT_INTEGRITY_CHECK_FAILED: {exc}",
                 stdout=stdout,
                 stderr=stderr,
+                stdout_truncated=stdout_truncated,
+                stderr_truncated=stderr_truncated,
                 exit_code=exit_code,
                 duration_seconds=duration,
             )
 
         inspection = inspect_output_parquet(out_path, limits)
-        scalar_result: Any = None
-        verified_result_json: str | None = None
-        if result_json_path.exists() and not result_json_path.is_symlink():
-            try:
-                import stat as _stat
-                from core.fs_utils import open_regular_file_nofollow
-
-                st_res = os.lstat(result_json_path)
-                if _stat.S_ISREG(st_res.st_mode) and st_res.st_size <= limits.max_stdio_bytes:
-                    fd_res = open_regular_file_nofollow(result_json_path)
-                    with os.fdopen(fd_res, "r", encoding="utf-8") as fh:
-                        loaded_res = json.load(fh)
-                    if isinstance(loaded_res, dict) and "value" in loaded_res:
-                        scalar_result = loaded_res["value"]
-                        verified_result_json = str(result_json_path)
-            except (OSError, ValueError, json.JSONDecodeError):
-                pass
+        scalar_result, verified_result_json, result_truncated = read_result_json(
+            result_json_path,
+            limits.max_result_json_bytes,
+        )
         artifacts = _collect_artifacts(out_dir, {out_path.name, "result.json"}, limits)
         return RawOutcome(
             host_error=None,
@@ -554,6 +576,7 @@ class DockerBackend:
             require_parquet_output=require_parquet_output,
             result_json_path=verified_result_json,
             scalar_result=scalar_result,
+            result_truncated=result_truncated,
             artifacts=artifacts,
         )
 
@@ -590,9 +613,9 @@ class DockerBackend:
         )
         if res.returncode != 0:
             return 0
-        ids = [line.strip() for line in res.stdout.splitlines() if line.strip()]
+        with self._lock:
+            active_ids = set(self._active_containers.values())
+        ids = [line.strip() for line in res.stdout.splitlines() if line.strip() and line.strip() not in active_ids]
         for cid in ids:
             self._remove_container(cid)
-        with self._lock:
-            self._active_containers.clear()
         return len(ids)

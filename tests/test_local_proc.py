@@ -267,7 +267,7 @@ class TestSandboxEngineAndLedger:
     def test_diff_failure_cleans_job_dir_and_records_failed(self, tmp_path: Path) -> None:
         input_pq = _write_sample_parquet(tmp_path / "step_0.parquet")
         engine = SandboxEngine(LocalProcBackend(), tmp_path / "ws", trust_generated_code=True)
-        with patch("core.engine.diff_parquet", side_effect=RuntimeError("duckdb boom")):
+        with patch("core.diff_engine.diff_parquet", side_effect=RuntimeError("duckdb boom")):
             prop = engine.propose("result_df = df.copy()\n", input_pq)
         assert prop.status == "FAILED"
         assert prop.exec_failure is not None

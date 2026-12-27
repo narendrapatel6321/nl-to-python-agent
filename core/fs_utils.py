@@ -68,7 +68,10 @@ _TYPE_PARAM_RE = re.compile(r"\(.*\)$")
 
 
 def open_regular_file_nofollow(path: Path) -> int:
-    """Open an existing regular file with O_NOFOLLOW; reject symlinks and special files."""
+    """Open an existing regular file with O_NOFOLLOW; reject symlinks and special files.
+
+    Note: O_NOFOLLOW is unavailable on Windows and guards only the final path component on POSIX.
+    """
     flags = os.O_RDONLY
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
@@ -101,28 +104,30 @@ def sha256_file(path: Path) -> str:
 
 
 def make_writable_tree(root: Path) -> None:
-    """Restore write permissions recursively so job cleanup can delete read-only copies."""
-    if not root.exists() and not os.path.lexists(root):
+    """Restore read/write/exec permissions recursively so cleanup can delete read-only trees."""
+    if not os.path.lexists(root):
         return
     if os.path.islink(root):
         return
     try:
         current = os.lstat(root).st_mode
         if stat.S_ISDIR(current):
-            os.chmod(root, current | stat.S_IWUSR | stat.S_IXUSR)
-            for entry in os.scandir(root):
-                if entry.is_symlink():
-                    continue
-                if entry.is_dir(follow_symlinks=False):
-                    make_writable_tree(Path(entry.path))
-                else:
-                    try:
-                        est = entry.stat(follow_symlinks=False)
-                        os.chmod(entry.path, est.st_mode | stat.S_IWUSR)
-                    except OSError:
-                        pass
+            os.chmod(root, stat.S_IMODE(current) | stat.S_IRUSR | stat.S_IWUSR | stat.S_IXUSR)
+            with os.scandir(root) as entries:
+                for entry in entries:
+                    if entry.is_symlink():
+                        continue
+                    if entry.is_dir(follow_symlinks=False):
+                        make_writable_tree(Path(entry.path))
+                    else:
+                        try:
+                            est = entry.stat(follow_symlinks=False)
+                            if stat.S_ISREG(est.st_mode):
+                                os.chmod(entry.path, stat.S_IMODE(est.st_mode) | stat.S_IWUSR)
+                        except OSError:
+                            pass
         elif stat.S_ISREG(current):
-            os.chmod(root, current | stat.S_IWUSR)
+            os.chmod(root, stat.S_IMODE(current) | stat.S_IWUSR)
     except OSError:
         pass
 

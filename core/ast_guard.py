@@ -1,9 +1,10 @@
-"""AST static safety guard enforcing an import allowlist and blocking dangerous ops."""
+"""Defense-in-depth AST static guard (not a replacement for OS/container isolation)."""
 
 from __future__ import annotations
 
 import ast
 import posixpath
+import string
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -43,6 +44,8 @@ BLOCKED_CALL_NAMES: frozenset[str] = frozenset(
         "memoryview",
         "bytearray",
         "format",
+        "exit",
+        "quit",
         "__builtins__",
     }
 )
@@ -89,6 +92,24 @@ BLOCKED_ATTR_NAMES: frozenset[str] = frozenset(
         "query",
         "system",
         "popen",
+        "Popen",
+        "check_output",
+        "check_call",
+        # Re-exported stdlib modules & host helpers inside allowlisted libs
+        "os",
+        "sys",
+        "subprocess",
+        "shutil",
+        "importlib",
+        "inspect",
+        "tempfile",
+        "io",
+        "modules",
+        "environ",
+        "get_handle",
+        "urlopen",
+        "listdir",
+        "unlink",
         # Filesystem I/O and deserialization via allowlisted libraries
         "read_pickle",
         "to_pickle",
@@ -110,6 +131,7 @@ BLOCKED_ATTR_NAMES: frozenset[str] = frozenset(
         "read_stata",
         "read_sas",
         "read_spss",
+        "read_iceberg",
         "to_csv",
         "to_clipboard",
         "to_latex",
@@ -124,12 +146,25 @@ BLOCKED_ATTR_NAMES: frozenset[str] = frozenset(
         "to_xml",
         "to_orc",
         "to_stata",
+        "to_iceberg",
+        "ExcelFile",
+        "ExcelWriter",
+        "HDFStore",
+        "dump",
         "imread",
         "imsave",
         "loadmat",
         "savemat",
         "mmread",
         "mmwrite",
+        "mminfo",
+        "wavfile",
+        "arff",
+        "readsav",
+        "hb_read",
+        "hb_write",
+        "netcdf_file",
+        "FortranFile",
         "savetxt",
         "loadtxt",
         "genfromtxt",
@@ -142,6 +177,19 @@ BLOCKED_ATTR_NAMES: frozenset[str] = frozenset(
         "tofile",
         "DataSource",
         "ctypeslib",
+        "print_figure",
+        "print_png",
+        "print_svg",
+        "print_jpg",
+        "print_jpeg",
+        "print_pdf",
+        "print_raw",
+        "print_rgba",
+        "print_tif",
+        "print_tiff",
+        "print_webp",
+        "print_avif",
+        "print_gif",
     }
 )
 
@@ -186,6 +234,7 @@ class _ASTGuardVisitor(ast.NodeVisitor):
         self.violations: list[GuardViolation] = []
         self.imports_seen: list[str] = []
         self._allowed_savefig_nodes: set[int] = set()
+        self._allowed_format_nodes: set[int] = set()
 
     def _add(
         self,
@@ -239,7 +288,14 @@ class _ASTGuardVisitor(ast.NodeVisitor):
         self._check_import_root(node.module, node)
 
         for alias in node.names:
-            if alias.name in BLOCKED_CALL_NAMES or alias.name in BLOCKED_ATTR_NAMES:
+            if alias.name == "*":
+                self._add(
+                    "import",
+                    f"{node.module}.*",
+                    f"Wildcard import 'from {node.module} import *' is disallowed",
+                    node,
+                )
+            elif alias.name in BLOCKED_CALL_NAMES or alias.name in BLOCKED_ATTR_NAMES:
                 self._add(
                     "import",
                     f"{node.module}.{alias.name}",
@@ -251,6 +307,14 @@ class _ASTGuardVisitor(ast.NodeVisitor):
     def _validate_savefig_call(self, node: ast.Call) -> None:
         target_node: ast.AST | None = node.args[0] if node.args else None
         for kw in node.keywords:
+            if kw.arg is None:
+                self._add(
+                    "call",
+                    "savefig",
+                    "Disallowed **kwargs unpacking in savefig()",
+                    node,
+                )
+                return
             if kw.arg == "fname":
                 target_node = kw.value
                 break
@@ -283,13 +347,20 @@ class _ASTGuardVisitor(ast.NodeVisitor):
         assert isinstance(node.func, ast.Attribute)
         target = node.func.value
         if isinstance(target, ast.Constant) and isinstance(target.value, str):
-            if "__" in target.value or "._" in target.value:
-                self._add(
-                    "call",
-                    "format",
-                    "Disallowed attribute traversal inside str.format()",
-                    node,
-                )
+            try:
+                parsed = list(string.Formatter().parse(target.value))
+            except ValueError as exc:
+                self._add("call", "format", f"Invalid format string: {exc}", node)
+                return
+            for _, field_name, _, _ in parsed:
+                if field_name and ("." in field_name or "[" in field_name):
+                    self._add(
+                        "call",
+                        "format",
+                        "Disallowed attribute/index traversal inside str.format()",
+                        node,
+                    )
+                    return
         else:
             self._add(
                 "call",
@@ -308,7 +379,16 @@ class _ASTGuardVisitor(ast.NodeVisitor):
             )
         elif isinstance(node.func, ast.Attribute):
             attr = node.func.attr
-            if attr in BLOCKED_ATTR_NAMES:
+            if attr == "to_string":
+                has_buf = any(kw.arg == "buf" or kw.arg is None for kw in node.keywords) or bool(node.args)
+                if has_buf:
+                    self._add(
+                        "call",
+                        attr,
+                        "Disallowed '.to_string()' with buffer/file argument",
+                        node,
+                    )
+            elif attr in BLOCKED_ATTR_NAMES:
                 self._add(
                     "call",
                     attr,
@@ -316,6 +396,7 @@ class _ASTGuardVisitor(ast.NodeVisitor):
                     node,
                 )
             elif attr == "format":
+                self._allowed_format_nodes.add(id(node.func))
                 self._validate_format_call(node)
             elif attr == "savefig":
                 self._allowed_savefig_nodes.add(id(node.func))
@@ -348,6 +429,16 @@ class _ASTGuardVisitor(ast.NodeVisitor):
                     "attribute",
                     node.attr,
                     "Disallowed reference to '.savefig' (only direct safe calls are permitted)",
+                    node,
+                )
+            self.generic_visit(node)
+            return
+        if node.attr == "format":
+            if id(node) not in self._allowed_format_nodes:
+                self._add(
+                    "attribute",
+                    node.attr,
+                    "Disallowed reference to '.format' (only direct validated calls are permitted)",
                     node,
                 )
             self.generic_visit(node)

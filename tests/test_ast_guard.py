@@ -150,6 +150,16 @@ class TestBlockedCallsAndAttributes:
             "g = (x for x in [1])\nf = g.gi_frame.f_globals",
             "import pandas as pd\npd.__builtins__",
             "try:\n    1/0\nexcept Exception as e:\n    t = e.__traceback__.tb_frame",
+            "from pandas import *",
+            "from numpy import *",
+            "import matplotlib\nmatplotlib.os.listdir('.')",
+            "import statistics\nstatistics.sys.modules",
+            "df.to_string(buf='/tmp/out.txt')",
+            "import numpy as np\nnp.array([1]).dump('/tmp/x.pkl')",
+            "fig.canvas.print_png('/tmp/evil.png')",
+            "f = '{0}'.format\nf(df)",
+            "'{0.gi_frame.f_globals}'.format(gen)",
+            "plt.savefig(**{'fname': '/tmp/evil.png'})",
         ],
     )
     def test_dangerous_calls_names_and_attrs_blocked(self, code: str) -> None:

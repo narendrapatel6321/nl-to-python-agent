@@ -39,23 +39,62 @@ _STDIO_CHUNK_BYTES = 8192
 _WINDOWS = os.name == "nt"
 
 
-def _read_stream_bounded(stream: Any, max_bytes: int) -> tuple[str, bool]:
-    """Read a text/binary stream up to max_bytes while draining the remainder safely."""
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"Non-standard JSON constant disallowed: {token}")
+
+
+def read_result_json(path: Path, max_bytes: int) -> tuple[Any, str | None, bool]:
+    """Safely read runner-emitted result.json with O_NOFOLLOW, fstat, and strict JSON checks."""
+    if not os.path.lexists(path):
+        return None, None, False
+    try:
+        fd = open_regular_file_nofollow(path)
+    except (OSError, ValueError):
+        return None, None, False
+    try:
+        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            fstat = os.fstat(fh.fileno())
+            if not stat.S_ISREG(fstat.st_mode):
+                return None, None, False
+            if int(fstat.st_size) > max_bytes:
+                return None, None, True
+            loaded = json.load(fh, parse_constant=_reject_json_constant)
+        if isinstance(loaded, dict) and "value" in loaded:
+            return loaded["value"], str(path), bool(loaded.get("truncated", False))
+        return None, None, False
+    except (OSError, ValueError, RecursionError, json.JSONDecodeError):
+        return None, None, False
+
+
+def _read_stream_bounded(
+    stream: Any,
+    max_bytes: int,
+    *,
+    keep_tail: bool = False,
+    out_state: dict[str, Any] | None = None,
+) -> tuple[str, bool]:
+    """Read a binary stream up to max_bytes while draining safely and preserving partial output."""
+    state = out_state if out_state is not None else {"buf": bytearray(), "truncated": False}
     if stream is None:
         return "", False
-    kept = bytearray()
-    truncated = False
+    buf: bytearray = state["buf"]
     try:
         while True:
             chunk = stream.read(_STDIO_CHUNK_BYTES)
             if not chunk:
                 break
             raw = chunk.encode("utf-8", errors="replace") if isinstance(chunk, str) else chunk
-            remaining = max_bytes - len(kept)
-            if remaining > 0:
-                kept.extend(raw[:remaining])
-            if len(raw) > remaining:
-                truncated = True
+            if keep_tail:
+                buf.extend(raw)
+                if len(buf) > max_bytes:
+                    del buf[: len(buf) - max_bytes]
+                    state["truncated"] = True
+            else:
+                remaining = max_bytes - len(buf)
+                if remaining > 0:
+                    buf.extend(raw[:remaining])
+                if len(raw) > remaining:
+                    state["truncated"] = True
     except (OSError, ValueError):
         pass
     finally:
@@ -63,7 +102,7 @@ def _read_stream_bounded(stream: Any, max_bytes: int) -> tuple[str, bool]:
             stream.close()
         except OSError:
             pass
-    return kept.decode("utf-8", errors="replace"), truncated
+    return bytes(buf).decode("utf-8", errors="replace"), bool(state["truncated"])
 
 
 def _collect_artifacts(out_dir: Path, skip_names: set[str], limits: ExecutionLimits) -> list[str]:
@@ -311,11 +350,11 @@ def inspect_output_parquet(path: Path, limits: ExecutionLimits) -> OutputInspect
         )
 
 
-def kill_process_tree(proc: subprocess.Popen[Any]) -> None:
+def kill_process_tree(proc: subprocess.Popen[Any], *, pgid: int | None = None) -> None:
     """Terminate a subprocess and all its descendants (POSIX process group / Windows taskkill)."""
-    if proc.poll() is not None:
-        return
     if _WINDOWS:
+        if proc.poll() is not None:
+            return
         try:
             subprocess.run(
                 ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
@@ -331,12 +370,21 @@ def kill_process_tree(proc: subprocess.Popen[Any]) -> None:
                 pass
         return
 
-    try:
-        pgid = os.getpgid(proc.pid)
-        os.killpg(pgid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
-    except OSError:
+    target_pgid = pgid
+    if target_pgid is None and proc.poll() is None:
+        try:
+            target_pgid = os.getpgid(proc.pid)
+        except OSError:
+            target_pgid = None
+    if target_pgid is not None:
+        try:
+            os.killpg(target_pgid, signal.SIGKILL)
+            return
+        except ProcessLookupError:
+            return
+        except OSError:
+            pass
+    if proc.poll() is None:
         try:
             proc.kill()
         except OSError:
@@ -376,9 +424,14 @@ def _minimal_env(tmp_dir: Path) -> dict[str, str]:
 
 
 def _copy_readonly(src: Path, dst: Path) -> str:
-    """Copy src to dst, verify matching SHA-256, and chmod read-only."""
-    src_hash = sha256_file(src)
-    shutil.copyfile(src, dst)
+    """Copy regular file via O_NOFOLLOW in one pass, verify SHA-256, and chmod read-only."""
+    fd = open_regular_file_nofollow(src)
+    hasher = hashlib.sha256()
+    with os.fdopen(fd, "rb") as src_fh, open(dst, "wb") as dst_fh:
+        while chunk := src_fh.read(_HASH_CHUNK_BYTES):
+            hasher.update(chunk)
+            dst_fh.write(chunk)
+    src_hash = hasher.hexdigest()
     dst_hash = sha256_file(dst)
     if src_hash != dst_hash:
         raise RuntimeError(f"Copied input hash mismatch: {src_hash} != {dst_hash}")
@@ -538,7 +591,7 @@ class LocalProcBackend:
             else:
                 same_uid_as_host = True
 
-        memory_cap_kind = "job_object" if _WINDOWS else "watchdog"
+        memory_cap_kind = "watchdog"
         caps = SandboxCapabilities(
             backend_name=self.name,
             network_blocked=network_blocked,
@@ -567,6 +620,8 @@ class LocalProcBackend:
         """Execute code in an isolated subprocess with per-job copy and RSS watchdog."""
         start_time = time.monotonic()
         active_job_id = job_id or uuid.uuid4().hex
+        job_dir = job_dir.resolve()
+        input_parquet_path = input_parquet_path.resolve()
         job_dir.mkdir(parents=True, exist_ok=True)
         out_dir = job_dir / "out"
         tmp_dir = job_dir / "tmp"
@@ -582,17 +637,22 @@ class LocalProcBackend:
         code_path = job_dir / "_user_code.py"
 
         copied_extras: dict[str, str] = {}
+        extra_checks: list[tuple[Path, Path, str]] = []
         try:
             src_hash_before = _copy_readonly(input_parquet_path, copied_input)
             if extra_inputs:
                 extras_dir = job_dir / "extras"
                 extras_dir.mkdir(parents=True, exist_ok=True)
                 for idx, (label, extra_src) in enumerate(extra_inputs.items()):
-                    ext = Path(extra_src).suffix.lower() or ".csv"
+                    resolved_extra = Path(extra_src).resolve()
+                    ext = resolved_extra.suffix.lower() or ".csv"
                     dst_extra = extras_dir / f"extra_{idx}{ext}"
-                    _copy_readonly(Path(extra_src), dst_extra)
+                    ehash = _copy_readonly(resolved_extra, dst_extra)
                     copied_extras[label] = str(dst_extra)
+                    extra_checks.append((resolved_extra, dst_extra, ehash))
         except Exception as exc:
+            with self._lock:
+                self._cancelled_jobs.discard(active_job_id)
             return RawOutcome(
                 host_error=f"INPUT_COPY_FAILED: {exc}",
                 duration_seconds=time.monotonic() - start_time,
@@ -601,7 +661,11 @@ class LocalProcBackend:
         runner_path.write_text(RUNNER_TEMPLATE, encoding="utf-8")
         code_path.write_text(code, encoding="utf-8")
 
-        if cancel_event is not None and cancel_event.is_set():
+        with self._lock:
+            pre_cancelled = active_job_id in self._cancelled_jobs
+            if pre_cancelled:
+                self._cancelled_jobs.discard(active_job_id)
+        if pre_cancelled or (cancel_event is not None and cancel_event.is_set()):
             return RawOutcome(
                 cancelled=True,
                 duration_seconds=time.monotonic() - start_time,
@@ -617,8 +681,9 @@ class LocalProcBackend:
         if _WINDOWS:
             popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
         else:
-            popen_kwargs["preexec_fn"] = _make_posix_preexec(limits)
+            popen_kwargs["start_new_session"] = True
 
+        fsize_limit = max(_MIN_RLIMIT_FSIZE_BYTES, limits.max_output_bytes)
         cmd = [
             self._python,
             str(runner_path),
@@ -627,19 +692,31 @@ class LocalProcBackend:
             str(code_path),
             "--max-artifacts",
             str(limits.max_artifacts),
+            "--fsize-limit",
+            str(fsize_limit),
         ]
         if not restrict_runtime:
             cmd.append("--unrestricted")
         if copied_extras:
             cmd.extend(["--extra-inputs", json.dumps(copied_extras)])
 
+        exec_start = time.monotonic()
         try:
             proc = subprocess.Popen(cmd, **popen_kwargs)
         except OSError as exc:
+            with self._lock:
+                self._cancelled_jobs.discard(active_job_id)
             return RawOutcome(
                 host_error=f"SUBPROCESS_SPAWN_FAILED: {exc}",
                 duration_seconds=time.monotonic() - start_time,
             )
+
+        spawn_pgid: int | None = None
+        if not _WINDOWS:
+            try:
+                spawn_pgid = os.getpgid(proc.pid)
+            except OSError:
+                spawn_pgid = proc.pid
 
         with self._lock:
             self._active_procs[active_job_id] = proc
@@ -652,41 +729,41 @@ class LocalProcBackend:
 
         def _watchdog_loop() -> None:
             nonlocal peak_rss, watchdog_tripped, cancelled, timed_out
-            deadline = start_time + limits.timeout_seconds
+            deadline = exec_start + limits.timeout_seconds
             while not stop_monitor.is_set() and proc.poll() is None:
                 if cancel_event is not None and cancel_event.is_set():
                     cancelled = True
-                    kill_process_tree(proc)
+                    kill_process_tree(proc, pgid=spawn_pgid)
                     return
                 with self._lock:
                     if active_job_id in self._cancelled_jobs:
                         cancelled = True
-                        kill_process_tree(proc)
+                        kill_process_tree(proc, pgid=spawn_pgid)
                         return
                 if time.monotonic() >= deadline:
                     timed_out = True
-                    kill_process_tree(proc)
+                    kill_process_tree(proc, pgid=spawn_pgid)
                     return
                 rss = _process_tree_rss_bytes(proc.pid)
                 if rss > peak_rss:
                     peak_rss = rss
                 if rss > limits.memory_limit_bytes:
                     watchdog_tripped = True
-                    kill_process_tree(proc)
+                    kill_process_tree(proc, pgid=spawn_pgid)
                     return
                 stop_monitor.wait(_WATCHDOG_POLL_SECONDS)
 
         monitor = threading.Thread(target=_watchdog_loop, daemon=True)
         monitor.start()
 
-        stdout_box: list[tuple[str, bool]] = [("", False)]
-        stderr_box: list[tuple[str, bool]] = [("", False)]
+        stdout_state: dict[str, Any] = {"buf": bytearray(), "truncated": False}
+        stderr_state: dict[str, Any] = {"buf": bytearray(), "truncated": False}
 
         def _drain_stdout() -> None:
-            stdout_box[0] = _read_stream_bounded(proc.stdout, limits.max_stdio_bytes)
+            _read_stream_bounded(proc.stdout, limits.max_stdio_bytes, keep_tail=False, out_state=stdout_state)
 
         def _drain_stderr() -> None:
-            stderr_box[0] = _read_stream_bounded(proc.stderr, limits.max_stdio_bytes)
+            _read_stream_bounded(proc.stderr, limits.max_stdio_bytes, keep_tail=True, out_state=stderr_state)
 
         stdout_thread = threading.Thread(target=_drain_stdout, daemon=True)
         stderr_thread = threading.Thread(target=_drain_stderr, daemon=True)
@@ -694,11 +771,11 @@ class LocalProcBackend:
         stderr_thread.start()
 
         try:
-            remaining = max(0.1, limits.timeout_seconds + 2.0 - (time.monotonic() - start_time))
+            remaining = max(0.1, limits.timeout_seconds + 2.0 - (time.monotonic() - exec_start))
             proc.wait(timeout=remaining)
         except subprocess.TimeoutExpired:
             timed_out = True
-            kill_process_tree(proc)
+            kill_process_tree(proc, pgid=spawn_pgid)
             try:
                 proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
@@ -706,22 +783,32 @@ class LocalProcBackend:
         finally:
             stop_monitor.set()
             monitor.join(timeout=2.0)
-            kill_process_tree(proc)
+            kill_process_tree(proc, pgid=spawn_pgid)
             stdout_thread.join(timeout=2.0)
             stderr_thread.join(timeout=2.0)
             with self._lock:
+                if active_job_id in self._cancelled_jobs:
+                    cancelled = True
                 self._active_procs.pop(active_job_id, None)
                 self._cancelled_jobs.discard(active_job_id)
+            if cancel_event is not None and cancel_event.is_set():
+                cancelled = True
 
-        stdout, stdout_truncated = stdout_box[0]
-        stderr, stderr_truncated = stderr_box[0]
+        stdout = bytes(stdout_state["buf"]).decode("utf-8", errors="replace")
+        stdout_truncated = bool(stdout_state["truncated"])
+        stderr = bytes(stderr_state["buf"]).decode("utf-8", errors="replace")
+        stderr_truncated = bool(stderr_state["truncated"])
         duration = time.monotonic() - start_time
         exit_code, term_signal = _interpret_returncode(proc.returncode)
 
-        # Verify input immutability on BOTH original input and job copy
+        # Verify input immutability on original input, job copy, and all extra inputs
         try:
             src_hash_after = sha256_file(input_parquet_path)
             copy_hash_after = sha256_file(copied_input)
+            extras_mutated = any(
+                sha256_file(esrc) != ehash or sha256_file(ecopy) != ehash
+                for esrc, ecopy, ehash in extra_checks
+            )
         except Exception as exc:
             return RawOutcome(
                 host_error=f"INPUT_INTEGRITY_CHECK_FAILED: {exc}",
@@ -735,7 +822,7 @@ class LocalProcBackend:
                 peak_memory_bytes=peak_rss or None,
             )
 
-        if src_hash_after != src_hash_before or copy_hash_after != src_hash_before:
+        if src_hash_after != src_hash_before or copy_hash_after != src_hash_before or extras_mutated:
             return RawOutcome(
                 host_error="INPUT_MUTATED",
                 stdout=stdout,
@@ -749,20 +836,10 @@ class LocalProcBackend:
             )
 
         inspection = inspect_output_parquet(out_path, limits)
-        scalar_result: Any = None
-        verified_result_json: str | None = None
-        if result_json_path.exists() and not result_json_path.is_symlink():
-            try:
-                st_res = os.lstat(result_json_path)
-                if stat.S_ISREG(st_res.st_mode) and st_res.st_size <= limits.max_stdio_bytes:
-                    fd_res = open_regular_file_nofollow(result_json_path)
-                    with os.fdopen(fd_res, "r", encoding="utf-8") as fh:
-                        loaded_res = json.load(fh)
-                    if isinstance(loaded_res, dict) and "value" in loaded_res:
-                        scalar_result = loaded_res["value"]
-                        verified_result_json = str(result_json_path)
-            except (OSError, ValueError, json.JSONDecodeError):
-                pass
+        scalar_result, verified_result_json, result_truncated = read_result_json(
+            result_json_path,
+            limits.max_result_json_bytes,
+        )
         artifacts = _collect_artifacts(out_dir, {out_path.name, "result.json"}, limits)
 
         return RawOutcome(
@@ -788,6 +865,7 @@ class LocalProcBackend:
             require_parquet_output=require_parquet_output,
             result_json_path=verified_result_json,
             scalar_result=scalar_result,
+            result_truncated=result_truncated,
             artifacts=artifacts,
         )
 
