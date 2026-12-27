@@ -1,29 +1,53 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
 [project]
 name = "nl-to-python-agent"
 version = "0.1.0"
-description = "Standalone, dataset-agnostic Python/Pandas analytics agent with capability-driven sandboxing."
+description = "Dataset-agnostic Python/Pandas analytics CLI and agent with capability-driven sandboxing."
 requires-python = ">=3.11"
 dependencies = [
     "pydantic>=2",
     "pydantic-settings",
-    "langgraph",
     "pandas",
     "numpy",
     "scipy",
     "matplotlib",
     "pyarrow",
-    "duckdb",
-    "mcp[cli]",
     "psutil",
 ]
+
+[project.optional-dependencies]
+agent = [
+    "langgraph",
+    "duckdb",
+]
+mcp = [
+    "mcp[cli]",
+    "cryptography<49; sys_platform == 'darwin' and platform_machine == 'x86_64'",
+]
+eval = [
+    "pytest",
+    "langgraph",
+    "duckdb",
+]
+
+[project.scripts]
+nl2py = "src.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["core", "backends", "src"]
 
 [dependency-groups]
 dev = [
     "pytest",
+    "langgraph",
+    "duckdb",
+    "mcp[cli]",
 ]
 
 [tool.uv]
-package = false
 # Keep older cryptography on Intel macOS where newer wheels lack x86_64 builds.
 constraint-dependencies = [
     "cryptography<49; sys_platform == 'darwin' and platform_machine == 'x86_64'",
