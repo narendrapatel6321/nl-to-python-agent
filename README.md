@@ -1,68 +1,103 @@
 # nl-to-python-agent
 
-Standalone, dataset-agnostic Python analytics agent with capability-driven sandboxing, host-verified Parquet diffs, and dual-caller human-in-the-loop control.
+Dataset-agnostic Python & Pandas analytics CLI, MCP server, and LangGraph agent with capability-driven sandboxing, multi-format tabular support (`CSV`, `TSV`, `JSON`, `JSONL`, `Parquet`), and a unified JSON contract.
 
-The sandbox runs plain Python analytics (`pandas`, `numpy`, `scipy`, `math`, `statistics`, `matplotlib`) against Parquet tables without exposing host secrets or overwriting canonical snapshots.
+Zero-LLM CLI commands (`nl2py inspect-data`, `nl2py run-python`) work out of the box without any `LLM_API_KEY` and do not import `langgraph`, `duckdb`, or `mcp`.
 
 ## Why It Exists
 
-Running raw `exec()` on LLM-generated Pandas code fails in two expensive ways:
+Running raw `exec()` on generated Pandas code fails in two expensive ways:
 
-1. **Unsafe execution** — unconstrained scripts can import `os`/`subprocess`/`socket`, read API keys, mutate files, or hang.
+1. **Unsafe execution** — unconstrained scripts can import `os`/`subprocess`/`socket`, leak API keys, write arbitrary files, flood stdout, or hang.
 2. **Silent corruption** — scripts exit `0` while dropping rows, failing to deduplicate conflicting keys, coercing `"$45.50"` to `NaN`, or guessing `MM/DD` on `DD/MM` dates.
 
 ## Architecture
 
 ![Architecture](architecture.svg)
 
-- **Control plane (`core/`, `src/`):** holds API keys, profiles Parquet files on the host (`core/profiler.py`), enforces static AST policy (`core/ast_guard.py`), orchestrates the 5-node LangGraph workflow (`interpret -> confirm -> generate -> guard -> execute`), diffs staged outputs with DuckDB (`core/diff_engine.py`), and promotes snapshots atomically with SHA-256 verification and SQLite WAL (`core/engine.py`).
-- **Execution plane (`backends/`):** receives zero secrets and a read-only copy of the input Parquet file. Backends run canary probes at init to report `SandboxCapabilities` and compute `untrusted_code_safe`:
-  - `LocalProcBackend` — subprocess isolation with read-only copy, minimal env, process-group kill, and `psutil` RSS watchdog (`untrusted_code_safe = False`; requires explicit opt-in).
+- **Zero-LLM CLI (`src/cli.py`):** exposes `nl2py inspect-data` and `nl2py run-python --code -` (stdin), returning the unified JSON envelope (`status`: `ok | failed | error | clarification_required`, exit code `0` for `ok`/`clarification_required` and `1` for `failed`/`error`).
+- **Defense-in-depth guardrails (`core/ast_guard.py`, `backends/runner.py`):** strict import allowlist (`pandas`, `numpy`, `scipy`, `math`, `statistics`, `matplotlib`), blocked reflection/`str.format`/filesystem methods, restricted runtime `__builtins__` + import hook, and `OUTPUT_DIR`-confined `savefig` wrappers (preserving `io.BytesIO`).
+- **Execution plane (`backends/`):** secret-free subprocess/container isolation, bounded stdout/stderr streaming (`truncated=true` when capped), POSIX `RLIMIT_CORE=0` / `RLIMIT_FSIZE`, process-group kill, `psutil` RSS watchdog, and canary-probed `SandboxCapabilities`:
+  - `LocalProcBackend` — copy isolation, read-only input, SHA-256 immutability check (`untrusted_code_safe = False`; requires `--allow-local-exec` / `TRUST_GENERATED_CODE=true`).
   - `DockerBackend` — hardened container (`--network=none`, `--read-only`, `--cap-drop=ALL`, `--security-opt=no-new-privileges`, cgroup memory/PID caps, non-root `65534:65534`).
-- **Dual-caller contract:** `caller_type="human"` pauses via LangGraph `interrupt()` with a spec card when a request is ambiguous; `caller_type="llm"` (including the MCP server `src/mcp_server.py`) returns a structured `ClarificationRequired` immediately.
+- **Control plane (`core/`, `src/`):** multi-format safe `O_NOFOLLOW` loader (`core/data_loader.py`), host-side profiler (`core/profiler.py`), DuckDB Parquet diff engine (`core/diff_engine.py`), SQLite WAL snapshot ledger (`core/engine.py`), bounded LRU `BoundedMemorySaver` checkpointer (`src/graph.py`), and dual-caller HITL (`caller_type="human"` pauses via `interrupt()`; `caller_type="llm"` returns structured `clarification_required`).
 
-## Quickstart
+## Installation
 
 ```bash
+# Lean zero-LLM CLI core
 uv sync
-cp .env.example .env   # add your OpenAI-compatible LLM credentials
-uv run pytest -q
+
+# Optional extras:
+#   uv sync --extra agent   # LangGraph + DuckDB diff engine
+#   uv sync --extra mcp     # Stdio MCP server (pins cryptography<49 on Intel macOS)
+#   uv sync --extra eval    # Evaluation & test suite
 ```
 
-### Optional Docker Sandbox Image
+## Quickstart (Zero-LLM CLI)
 
 ```bash
+# 1. Inspect any CSV, TSV, JSON, JSONL, or Parquet file
+uv run nl2py inspect-data data/orders.csv --top-k 5 --sample-rows 3
+
+# 2. Run guarded Python/Pandas code via stdin
+uv run nl2py run-python --data data/orders.csv --code - --allow-local-exec <<'PY'
+result = {
+    "rows": len(df),
+    "columns": list(df.columns),
+}
+result_df = df.head(10)
+PY
+
+# 3. Optional Docker isolation
 docker build -t nl-to-python-agent-sandbox:latest .
+uv run nl2py run-python --data data/orders.csv --code - --backend docker <<'PY'
+result = float(df["amount"].sum())
+PY
 ```
 
-### MCP Server (stdio)
+## Unified JSON Envelope
 
-Exposes `inspect_dataset` and `query_python_agent` (confined to `MCP_ALLOWED_DATA_ROOT`, defaulting to the current working directory):
+All CLI (`nl2py`), graph, and MCP calls emit:
+
+```json
+{
+  "status": "ok",
+  "error": null,
+  "error_type": null,
+  "truncated": false,
+  "code": "...",
+  "stdout": "",
+  "stderr": "",
+  "result": {},
+  "artifacts": [],
+  "tables": [],
+  "clarification": null,
+  "meta": {}
+}
+```
+
+## Optional LLM & MCP Modes
+
+Copy `.env.example` to `.env` (leave `LLM_TEMPERATURE` / `LLM_MAX_TOKENS` blank for reasoning models):
 
 ```bash
-uv run python -m src.mcp_server
+cp .env.example .env
+
+# Standalone LLM workflow
+uv run nl2py ask --data data/orders.csv --query "Compute mean revenue by region" --trust-generated-code
+
+# Stdio MCP server (inspect_dataset, run_python_code, query_python_agent)
+uv run nl2py mcp
 ```
 
-## Offline 90-Task Benchmark (`evals/`)
+## Benchmarks (`evals/`)
 
-- `evals/corrupt.py` generates deterministic clean/corrupted Parquet pairs (`orders`, `events`, `measurements` across seeds `42, 101, 2026`) with ambiguous slash dates, sentinels, mixed currency strings, conflicting duplicate keys, whitespace/case drift, and NULL-heavy join traps.
-- `evals/questions.json` holds 90 contract-scored tasks (`30 dev` / `60 test`: `36 transform`, `30 flag`, `24 ask_clarification`, evenly balanced across `easy` / `medium` / `hard` — 30 each).
-- `evals/scorer.py` scores output contracts, flags silent failures, and computes Wilson 95% confidence intervals.
+### 1. Synthetic 90-Task Messy-Data Suite (`evals/corrupt.py`, `evals/questions.json`)
 
-```bash
-uv run python -m evals.corrupt --dataset all --output-dir evals/data
-uv run python -m evals.run_ablation \
-  --data-dir evals/data \
-  --questions evals/questions.json \
-  --split dev \
-  --delay 7.5 \
-  --output evals/results/dev_run.json \
-  --trust-generated-code
-```
+Deterministic clean/corrupted Parquet pairs (`orders`, `events`, `measurements` across seeds `42, 101, 2026`): `30 dev` / `60 test` (`36 transform`, `30 flag`, `24 ask_clarification`, evenly balanced `easy`/`medium`/`hard`).
 
-## Results (`gemini-3.5-flash-lite`)
-
-Evaluated on the **frozen 60-task `test` split** (`--delay 7.5`) after tuning ambiguity handling on the 30-task `dev` split:
+Evaluated on the **frozen 60-task `test` split** (`gemini-3.5-flash-lite`, `--delay 7.5`):
 
 | Split | Cases | `pass@1` | 95% Wilson CI | `success@3` | Silent Failure | Mean Latency | Total Tokens |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -71,18 +106,32 @@ Evaluated on the **frozen 60-task `test` split** (`--delay 7.5`) after tuning am
 
 - **By bucket (`test`):** `transform` **95.8%** (23/24) · `ask_clarification` **87.5%** (14/16) · `flag` **75.0%** (15/20).
 - **By difficulty (`test`):** `easy` **95.0%** (19/20) · `medium` **90.0%** (18/20) · `hard` **75.0%** (15/20).
-- **Initial baseline note:** An earlier 12-task `dev` run scored **75.0%** `pass@1` (9/12) with **0/3** `ask_clarification`; adding explicit ambiguity rules and host-grounded slash-date/vague-prompt checks in `src/nodes.py` lifted `ask_clarification` recall to **87.5%** on frozen `test`.
-- **What the 8 `test` failures show:** 3 false-positive clarifications on complex `flag` tasks (`test_fl_07`, `test_fl_19`, `test_fl_20`, `silent=False`), 1 clean circuit-breaker halt (`test_fl_15`, `silent=False`), and 4 true silent failures (`test_tr_03` pivot rows `20 > 8`, `test_fl_10` introduced 27 nulls, and `test_cl_07`/`test_cl_13` subtle ambiguity traps).
 
-Offline unit suite: `140 passed, 1 skipped` (1 skip is the optional live Docker probe).
+### 2. InfiAgent-DABench Harness (`evals/dabench.py`)
+
+Resume-safe JSONL harness with `--delay`, optional `--with-interpret`, `@key[value]` + structured `result` extraction, Wilson 95% CI, error rate, repair recovery rate, and failure-category breakdown. Only non-`api_error` records are appended to the output JSONL, and summaries count the latest verdict per `question_id`.
+
+```bash
+uv run python -m evals.dabench \
+  --questions evals/data/dabench/da-dev-questions.jsonl \
+  --labels evals/data/dabench/da-dev-labels.jsonl \
+  --tables-dir evals/data/dabench/da-dev-tables \
+  --output evals/results/dabench.jsonl \
+  --summary evals/results/dabench_summary.json \
+  --delay 8.0 \
+  --trust-generated-code
+```
 
 ## Honest Limits
 
 - `LocalProcBackend` is not an OS sandbox (`untrusted_code_safe = False`; runs as host UID without network/mount namespaces).
-- `DockerBackend` requires a running Docker daemon (not available by default on Google Colab).
-- Static AST checks are defense-in-depth, not isolation; runtime watchdogs and containers enforce CPU/memory bounds.
-- Synthetic 3-table benchmark (`orders`, `events`, `measurements`) does not test multi-table warehouse schema discovery.
-- `evals/` does not bundle precomputed golden outputs; `numeric_tolerances` run only when a caller passes an expected-output `reference_path` to `score_case()`.
+- `DockerBackend` requires a running Docker daemon.
+- Static AST checks and restricted builtins are defense-in-depth, not isolation; containers enforce hard cgroup CPU/memory/PID/filesystem bounds.
+- InfiAgent-DABench live baseline requires downloading the official dataset into `evals/data/dabench/` and configuring `LLM_API_KEY` (or `LLM_API_KEYS`) in `.env`.
+
+## Repository
+
+`https://github.com/narendrapatel6321/nl-to-python-agent`
 
 ## License
 

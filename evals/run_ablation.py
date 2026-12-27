@@ -61,6 +61,40 @@ def _resolve_case_dataset(
     return expected
 
 
+def _latest_records_by_id(records: Sequence[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    latest: dict[str, dict[str, Any]] = {}
+    for rec in records:
+        cid = str(rec.get("case_id") or rec.get("id") or "")
+        if cid:
+            latest[cid] = rec
+    return latest
+
+
+def _summarize_failure_breakdown(scores: Sequence[CaseScore]) -> dict[str, Any]:
+    total = len(scores)
+    exec_errors = 0
+    retried = 0
+    recovered = 0
+    categories: dict[str, int] = {}
+    for sc in scores:
+        if sc.retry_count > 0:
+            retried += 1
+            if sc.passed:
+                recovered += 1
+        if sc.status not in {"succeeded", "needs_clarification", "disallowed", "policy_denied"}:
+            exec_errors += 1
+        if not sc.passed:
+            key = sc.status if sc.status != "succeeded" else ("silent_failure" if sc.silent_failure else "failed")
+            categories[key] = categories.get(key, 0) + 1
+    return {
+        "error_rate": round((exec_errors / total) if total > 0 else 0.0, 6),
+        "retried_cases": retried,
+        "repair_recovered": recovered,
+        "repair_recovery_rate": round((recovered / retried) if retried > 0 else 0.0, 6),
+        "failure_categories": dict(sorted(categories.items())),
+    }
+
+
 def run_ablation(
     *,
     questions_path: Path,
@@ -71,9 +105,24 @@ def run_ablation(
     deps: PipelineDeps | None = None,
     trust_generated_code: bool = False,
     sleep_fn: Callable[[float], None] = time.sleep,
+    jsonl_output: Path | None = None,
+    resume: bool = False,
 ) -> tuple[AggregateMetrics, list[CaseScore]]:
-    """Run matching evaluation cases with pacing delay and return metrics + per-case scores."""
+    """Run matching evaluation cases with pacing delay and optional resume-safe JSONL output."""
     cases = load_questions(questions_path, split=split)
+    completed_by_id: dict[str, CaseScore] = {}
+    if resume and jsonl_output is not None and jsonl_output.exists():
+        raw_lines = [
+            json.loads(line)
+            for line in jsonl_output.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        for cid, rec in _latest_records_by_id(raw_lines).items():
+            if rec.get("status") != "api_error":
+                completed_by_id[cid] = CaseScore.model_validate(rec)
+
+    if jsonl_output is not None:
+        jsonl_output.parent.mkdir(parents=True, exist_ok=True)
 
     ws_ctx = tempfile.TemporaryDirectory(prefix="nl2py_ablation_") if deps is None else nullcontext(None)
     data_ctx = (
@@ -98,11 +147,15 @@ def run_ablation(
         resolved_data_dir = data_dir if data_dir is not None else (Path(data_tmp) if data_tmp else Path("."))
         dataset_cache: dict[tuple[str, int], Path] = {}
         graph = build_graph(active_deps)
-        scores: list[CaseScore] = []
+        scores_by_id: dict[str, CaseScore] = dict(completed_by_id)
+        executed_count = 0
 
-        for idx, case in enumerate(cases):
-            if idx > 0 and delay_seconds > 0:
+        for case in cases:
+            if case.id in completed_by_id:
+                continue
+            if executed_count > 0 and delay_seconds > 0:
                 sleep_fn(delay_seconds)
+            executed_count += 1
             case_data_path = _resolve_case_dataset(
                 case,
                 data_path=data_path,
@@ -125,9 +178,14 @@ def run_ablation(
                 result["latency_seconds"] = wall_latency
             staged = Path(str(result["staged_path"])) if result.get("staged_path") else None
             # Do not pass clean_path as reference_path: tasks expect corrupted row counts or derived columns.
-            scores.append(score_case(case, result, output_path=staged))
+            sc = score_case(case, result, output_path=staged)
+            scores_by_id[case.id] = sc
+            if jsonl_output is not None and sc.status != "api_error":
+                with jsonl_output.open("a", encoding="utf-8") as fh:
+                    fh.write(sc.model_dump_json() + "\n")
 
-    return summarize_scores(scores), scores
+    ordered_scores = [scores_by_id[c.id] for c in cases if c.id in scores_by_id]
+    return summarize_scores(ordered_scores), ordered_scores
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -170,6 +228,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional path to write full JSON evaluation report.",
     )
     parser.add_argument(
+        "--jsonl-output",
+        default=None,
+        type=Path,
+        help="Optional path to append non-api_error per-case JSONL records incrementally.",
+    )
+    parser.add_argument(
+        "--resume",
+        action="store_true",
+        help="Resume from existing --jsonl-output skipping completed non-api_error case IDs.",
+    )
+    parser.add_argument(
         "--trust-generated-code",
         action="store_true",
         help="Explicit opt-in when running on a local backend whose untrusted_code_safe is False.",
@@ -187,11 +256,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         split=args.split,
         delay_seconds=max(0.0, float(args.delay)),
         trust_generated_code=bool(args.trust_generated_code),
+        jsonl_output=args.jsonl_output,
+        resume=bool(args.resume),
     )
     payload = {
         "split": args.split,
         "delay_seconds": args.delay,
         "metrics": metrics.model_dump(),
+        "breakdown": _summarize_failure_breakdown(scores),
         "cases": [s.model_dump() for s in scores],
     }
     text = json.dumps(payload, indent=2)
