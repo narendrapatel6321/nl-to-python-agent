@@ -24,9 +24,16 @@ staging/
 snapshots/
 jobs/
 
-# Evaluation outputs & generated benchmark datasets
+# Evaluation outputs, local reference docs & generated benchmark datasets
+docs/
 evals/results/*.json
+evals/results/*.jsonl
 evals/data/
+
+# Packaging build artifacts
+dist/
+build/
+*.egg-info/
 
 # OS metadata
 .DS_Store
