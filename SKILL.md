@@ -78,7 +78,7 @@ Every CLI and MCP call returns these keys:
 
 ## Sandbox Rules (Important)
 
-- **Allowed imports only (including submodules):** `pandas`, `numpy`, `scipy`, `math`, `statistics`, `matplotlib` (e.g. `import matplotlib.pyplot as plt`, `from scipy import stats`). `pd`, `np`, and `plt` are **not** preloaded — import them explicitly. Wildcard imports (`from pandas import *`) are blocked.
+- **Allowed imports only (including submodules):** `pandas`, `numpy`, `scipy`, `math`, `statistics`, `matplotlib`, `datetime`, `re`, `sklearn`, `statsmodels` (e.g. `import matplotlib.pyplot as plt`, `from scipy import stats`; `sklearn.datasets`/`externals`, `statsmodels.datasets`, and `joblib` are blocked). `pd`, `np`, and `plt` are **not** preloaded — import them explicitly. Wildcard imports (`from pandas import *`) are blocked.
 - **Preloaded variables:** `df` (first `--data` file), `DATA_FILES` (dict of 2nd+ `--data` files by stem), `INPUT_PATH`, `OUTPUT_PATH`, `OUTPUT_DIR`, `SAVE_CHART(name, fig=None)`.
 - **Outputs:** assign answers to `result` and transformed DataFrames to `result_df`.
 - **Charts:** `plt.savefig("chart.png")`, `fig.savefig("chart.svg")`, and `SAVE_CHART("chart.png", fig)` all write inside `OUTPUT_DIR` and automatically populate `artifacts[]`. Only relative `.png`, `.jpg`, `.jpeg`, and `.svg` paths are allowed (literal absolute paths, `..`, symlinks, and direct `canvas.print_*` calls are blocked).

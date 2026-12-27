@@ -24,6 +24,9 @@ class TestAllowedImportsAndCode:
             "import matplotlib\nimport matplotlib.pyplot as plt",
             "from pandas.api.types import is_numeric_dtype",
             "import numpy.linalg as la",
+            "import datetime\nimport re",
+            "from sklearn.linear_model import LinearRegression\nfrom sklearn.metrics import mean_squared_error",
+            "import statsmodels.api as sm",
         ],
     )
     def test_allowlisted_imports_pass(self, code: str) -> None:
@@ -33,7 +36,7 @@ class TestAllowedImportsAndCode:
         assert res.syntax_error is False
         assert assert_code_safe(code).allowed is True
 
-    def test_allowlist_contains_exact_six_packages(self) -> None:
+    def test_allowlist_contains_expected_packages(self) -> None:
         assert ALLOWED_TOP_LEVEL_IMPORTS == {
             "pandas",
             "numpy",
@@ -41,6 +44,10 @@ class TestAllowedImportsAndCode:
             "math",
             "statistics",
             "matplotlib",
+            "datetime",
+            "re",
+            "sklearn",
+            "statsmodels",
         }
 
     def test_realistic_analytics_snippet_allowed(self) -> None:
@@ -100,6 +107,9 @@ class TestBlockedImports:
             "from . import helper",
             "from ..core import contracts",
             "from pandas import eval",
+            "from sklearn.datasets import fetch_openml",
+            "from sklearn.externals import joblib",
+            "from statsmodels.datasets import get_rdataset",
         ],
     )
     def test_from_and_relative_imports_blocked(self, code: str) -> None:

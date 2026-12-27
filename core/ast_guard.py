@@ -19,6 +19,18 @@ ALLOWED_TOP_LEVEL_IMPORTS: frozenset[str] = frozenset(
         "math",
         "statistics",
         "matplotlib",
+        "datetime",
+        "re",
+        "sklearn",
+        "statsmodels",
+    }
+)
+
+BLOCKED_IMPORT_PREFIXES: frozenset[str] = frozenset(
+    {
+        "sklearn.datasets",
+        "sklearn.externals",
+        "statsmodels.datasets",
     }
 )
 
@@ -110,6 +122,10 @@ BLOCKED_ATTR_NAMES: frozenset[str] = frozenset(
         "urlopen",
         "listdir",
         "unlink",
+        "datasets",
+        "externals",
+        "joblib",
+        "get_rdataset",
         # Filesystem I/O and deserialization via allowlisted libraries
         "read_pickle",
         "to_pickle",
@@ -255,6 +271,15 @@ class _ASTGuardVisitor(ast.NodeVisitor):
 
     def _check_import_root(self, full_name: str, node: ast.AST) -> None:
         self.imports_seen.append(full_name)
+        for prefix in BLOCKED_IMPORT_PREFIXES:
+            if full_name == prefix or full_name.startswith(f"{prefix}."):
+                self._add(
+                    "import",
+                    full_name,
+                    f"Import '{full_name}' is blocked by security policy",
+                    node,
+                )
+                return
         top_level = full_name.split(".", 1)[0]
         if top_level in self._allowed_imports:
             return

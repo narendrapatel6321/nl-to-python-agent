@@ -4,7 +4,13 @@ from __future__ import annotations
 
 import json
 
-from core.ast_guard import ALLOWED_CHART_EXTENSIONS, ALLOWED_TOP_LEVEL_IMPORTS, BLOCKED_ATTR_NAMES, BLOCKED_CALL_NAMES
+from core.ast_guard import (
+    ALLOWED_CHART_EXTENSIONS,
+    ALLOWED_TOP_LEVEL_IMPORTS,
+    BLOCKED_ATTR_NAMES,
+    BLOCKED_CALL_NAMES,
+    BLOCKED_IMPORT_PREFIXES,
+)
 
 _TEMPLATE_BODY = '''"""Isolated job runner executed inside a sandboxed process or container."""
 from __future__ import annotations
@@ -24,6 +30,7 @@ import pandas as pd
 
 _ALLOWED_IMPORTS = frozenset(__ALLOWED_IMPORTS_JSON__)
 _ALLOWED_CHART_EXTS = frozenset(__ALLOWED_CHART_EXTS_JSON__)
+_BLOCKED_IMPORT_PREFIXES = frozenset(__BLOCKED_IMPORT_PREFIXES_JSON__)
 _BLOCKED_BUILTINS = frozenset(__BLOCKED_BUILTINS_JSON__)
 _BLOCKED_SYMBOLS = frozenset(__BLOCKED_SYMBOLS_JSON__)
 
@@ -302,6 +309,9 @@ def _make_restricted_builtins(output_dir: Path, max_artifacts: int) -> dict[str,
     ) -> object:
         if level != 0:
             raise _DisallowedRuntimeOp("DISALLOWED_OPERATION: Relative imports are disallowed")
+        for prefix in _BLOCKED_IMPORT_PREFIXES:
+            if name == prefix or name.startswith(f"{prefix}."):
+                raise _DisallowedRuntimeOp(f"DISALLOWED_OPERATION: Import '{name}' is blocked by security policy")
         top = name.split(".", 1)[0]
         if top not in _ALLOWED_IMPORTS:
             raise _DisallowedRuntimeOp(f"DISALLOWED_OPERATION: Import '{name}' is not in the allowlist")
@@ -394,6 +404,7 @@ def _build_runner_template() -> str:
         _TEMPLATE_BODY
         .replace("__ALLOWED_IMPORTS_JSON__", json.dumps(sorted(ALLOWED_TOP_LEVEL_IMPORTS)))
         .replace("__ALLOWED_CHART_EXTS_JSON__", json.dumps(sorted(ALLOWED_CHART_EXTENSIONS)))
+        .replace("__BLOCKED_IMPORT_PREFIXES_JSON__", json.dumps(sorted(BLOCKED_IMPORT_PREFIXES)))
         .replace("__BLOCKED_BUILTINS_JSON__", json.dumps(sorted(BLOCKED_CALL_NAMES)))
         .replace("__BLOCKED_SYMBOLS_JSON__", json.dumps(sorted(BLOCKED_ATTR_NAMES)))
     )

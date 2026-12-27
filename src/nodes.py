@@ -276,9 +276,11 @@ def _llm_generate(llm_client: LLMClient, state: AgentState) -> tuple[str, dict[s
         )
     system_prompt = (
         "Generate ONLY safe, standalone Python/Pandas code. "
-        "Allowed imports ONLY: pandas, numpy, scipy, math, statistics, matplotlib. "
-        "Do NOT import os, sys, io, subprocess, socket, pathlib, use wildcard imports, call open/eval/exec/__import__/type, "
-        "or call file I/O or query methods (read_csv, to_parquet, query, etc.). "
+        "Allowed imports ONLY: pandas, numpy, scipy, math, statistics, matplotlib, datetime, re, sklearn, statsmodels "
+        "(no sklearn.datasets/externals or statsmodels.datasets/joblib). "
+        "Do NOT import os, sys, io, time, subprocess, socket, pathlib, use wildcard imports, call open/eval/exec/__import__/type, "
+        "or call file I/O or query methods (read_csv, to_csv, to_parquet, query, etc.). "
+        "Use the string 'object' (not bare `object`) for dtypes such as select_dtypes(include='object') or astype('object'). "
         f"{output_rule}"
         "Output pure Python code only."
     )
