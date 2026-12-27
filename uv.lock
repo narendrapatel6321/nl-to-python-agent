@@ -1327,12 +1327,9 @@ wheels = [
 [[package]]
 name = "nl-to-python-agent"
 version = "0.1.0"
-source = { virtual = "." }
+source = { editable = "." }
 dependencies = [
-    { name = "duckdb" },
-    { name = "langgraph" },
     { name = "matplotlib" },
-    { name = "mcp", extra = ["cli"] },
     { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
     { name = "numpy", version = "2.5.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
     { name = "pandas" },
@@ -1344,28 +1341,56 @@ dependencies = [
     { name = "scipy", version = "1.18.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
 ]
 
+[package.optional-dependencies]
+agent = [
+    { name = "duckdb" },
+    { name = "langgraph" },
+]
+eval = [
+    { name = "duckdb" },
+    { name = "langgraph" },
+    { name = "pytest" },
+]
+mcp = [
+    { name = "cryptography", version = "48.0.1", source = { registry = "https://pypi.org/simple" }, marker = "platform_machine == 'x86_64' and sys_platform == 'darwin'" },
+    { name = "mcp", extra = ["cli"] },
+]
+
 [package.dev-dependencies]
 dev = [
+    { name = "duckdb" },
+    { name = "langgraph" },
+    { name = "mcp", extra = ["cli"] },
     { name = "pytest" },
 ]
 
 [package.metadata]
 requires-dist = [
-    { name = "duckdb" },
-    { name = "langgraph" },
+    { name = "cryptography", marker = "platform_machine == 'x86_64' and sys_platform == 'darwin' and extra == 'mcp'", specifier = "<49" },
+    { name = "duckdb", marker = "extra == 'agent'" },
+    { name = "duckdb", marker = "extra == 'eval'" },
+    { name = "langgraph", marker = "extra == 'agent'" },
+    { name = "langgraph", marker = "extra == 'eval'" },
     { name = "matplotlib" },
-    { name = "mcp", extras = ["cli"] },
+    { name = "mcp", extras = ["cli"], marker = "extra == 'mcp'" },
     { name = "numpy" },
     { name = "pandas" },
     { name = "psutil" },
     { name = "pyarrow" },
     { name = "pydantic", specifier = ">=2" },
     { name = "pydantic-settings" },
+    { name = "pytest", marker = "extra == 'eval'" },
     { name = "scipy" },
 ]
+provides-extras = ["agent", "mcp", "eval"]
 
 [package.metadata.requires-dev]
-dev = [{ name = "pytest" }]
+dev = [
+    { name = "duckdb" },
+    { name = "langgraph" },
+    { name = "mcp", extras = ["cli"] },
+    { name = "pytest" },
+]
 
 [[package]]
 name = "numpy"

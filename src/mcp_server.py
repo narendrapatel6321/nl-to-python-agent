@@ -6,6 +6,7 @@ import atexit
 import os
 import shutil
 import tempfile
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -16,16 +17,14 @@ from core.ast_guard import check_code
 from core.config import LLMClient, get_settings
 from core.contracts import ExecutionLimits, classify
 from core.data_loader import detect_format, table_summary_from_df
-from core.engine import SandboxEngine
 from core.envelope import graph_result_to_envelope, make_envelope
 from core.fs_utils import open_regular_file_nofollow
 from core.profiler import profile_dataset
-from src.graph import ask, build_graph
-from src.nodes import PipelineDeps
 
 _MAX_TOP_K = 50
 _MAX_SAMPLE_ROWS = 20
 _TEMP_WORKSPACES: list[Path] = []
+_INIT_LOCK = threading.Lock()
 
 
 def _cleanup_temp_workspaces() -> None:
@@ -38,7 +37,10 @@ def _cleanup_temp_workspaces() -> None:
 atexit.register(_cleanup_temp_workspaces)
 
 
-def _default_deps() -> PipelineDeps:
+def _default_deps() -> Any:
+    from core.engine import SandboxEngine
+    from src.nodes import PipelineDeps
+
     settings = get_settings()
     if settings.mcp_workspace_dir:
         workspace = Path(settings.mcp_workspace_dir).resolve()
@@ -76,7 +78,7 @@ def _validate_dataset_path(dataset_path: str, allowed_root: Path) -> Path:
 
 
 def create_mcp_server(
-    deps: PipelineDeps | None = None,
+    deps: Any | None = None,
     *,
     allowed_data_root: Path | str | None = None,
 ) -> MCPServer:
@@ -92,12 +94,20 @@ def create_mcp_server(
     runtime: dict[str, Any] = {"deps": deps, "graph": None}
     data_root = _resolve_allowed_root(allowed_data_root)
 
+    def _get_deps() -> Any:
+        with _INIT_LOCK:
+            if runtime["deps"] is None:
+                runtime["deps"] = _default_deps()
+            return runtime["deps"]
+
     def _get_graph() -> Any:
-        if runtime["deps"] is None:
-            runtime["deps"] = _default_deps()
-        if runtime["graph"] is None:
-            runtime["graph"] = build_graph(runtime["deps"])
-        return runtime["graph"]
+        from src.graph import build_graph
+
+        active_deps = _get_deps()
+        with _INIT_LOCK:
+            if runtime["graph"] is None:
+                runtime["graph"] = build_graph(active_deps)
+            return runtime["graph"]
 
     @server.tool()
     def inspect_dataset(
@@ -142,19 +152,30 @@ def create_mcp_server(
             return make_envelope("failed", error=msg, error_type=err_type, code=code, stderr=msg)
 
         active_deps = runtime["deps"]
-        if active_deps is None:
-            active_deps = _default_deps()
-            runtime["deps"] = active_deps
-        caps = active_deps.engine.capabilities
-        if not caps.untrusted_code_safe and not active_deps.engine._trust_generated_code:
-            return make_envelope(
-                "failed",
-                error="Execution denied by sandbox policy (set TRUST_GENERATED_CODE=true to opt in on local_proc).",
-                error_type="POLICY_DENIED",
-                code=code,
-            )
+        if active_deps is not None:
+            engine = active_deps.engine
+            caps = engine.capabilities
+            if not caps.untrusted_code_safe and not engine.trust_generated_code:
+                return make_envelope(
+                    "failed",
+                    error="Execution denied by sandbox policy (set TRUST_GENERATED_CODE=true to opt in on local_proc).",
+                    error_type="POLICY_DENIED",
+                    code=code,
+                )
+            # Always execute on the configured engine backend (never downgrade Docker -> local_proc).
+            backend = engine.backend
+        else:
+            settings = get_settings()
+            backend = LocalProcBackend()
+            caps = backend.probe()
+            if not caps.untrusted_code_safe and not settings.trust_generated_code:
+                return make_envelope(
+                    "failed",
+                    error="Execution denied by sandbox policy (set TRUST_GENERATED_CODE=true to opt in on local_proc).",
+                    error_type="POLICY_DENIED",
+                    code=code,
+                )
 
-        backend = LocalProcBackend()
         limits = ExecutionLimits(timeout_seconds=max(1.0, min(120.0, float(timeout_seconds))))
         with tempfile.TemporaryDirectory(prefix="nl2py_mcp_run_") as tmp_dir:
             raw = backend.execute(
@@ -180,7 +201,7 @@ def create_mcp_server(
                 status,
                 error=err_msg,
                 error_type=err_type_enum.value,
-                truncated=bool(raw.stdout_truncated or raw.stderr_truncated),
+                truncated=bool(raw.stdout_truncated or raw.stderr_truncated or raw.result_truncated),
                 code=code,
                 stdout=raw.stdout,
                 stderr=raw.stderr,
@@ -188,13 +209,15 @@ def create_mcp_server(
             )
         return make_envelope(
             "ok",
-            truncated=bool(raw.stdout_truncated or raw.stderr_truncated),
+            truncated=bool(raw.stdout_truncated or raw.stderr_truncated or raw.result_truncated),
             code=code,
             stdout=raw.stdout,
             stderr=raw.stderr,
             result=result_payload,
-            artifacts=list(raw.artifacts),
+            # Temp workspace is cleaned up before returning; omit dangling paths.
+            artifacts=[],
             tables=tables_out,
+            meta={"backend": backend.name},
         )
 
     @server.tool()
@@ -204,6 +227,8 @@ def create_mcp_server(
         max_retries: int = 3,
     ) -> dict[str, Any]:
         """Run an analytics request as caller_type='llm' and return the unified JSON envelope."""
+        from src.graph import ask
+
         safe_path = _validate_dataset_path(dataset_path, data_root)
         graph = _get_graph()
         result = ask(

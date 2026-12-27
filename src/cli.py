@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shutil
 import sys
 import tempfile
@@ -116,7 +117,18 @@ def _cmd_run_python(args: argparse.Namespace) -> int:
     except Exception as exc:
         return _emit(make_envelope("error", error=str(exc), error_type=type(exc).__name__))
 
-    extra_inputs = {p.stem: p.resolve() for p in data_paths[1:]}
+    extra_inputs: dict[str, Path] = {}
+    for extra in data_paths[1:]:
+        stem = extra.stem
+        if stem == primary_path.stem or stem in extra_inputs:
+            return _emit(
+                make_envelope(
+                    "error",
+                    error=f"Duplicate dataset stem '{stem}' across --data flags. Rename files to use unique stems.",
+                    error_type="DUPLICATE_DATA_STEM",
+                )
+            )
+        extra_inputs[stem] = extra.resolve()
 
     guard = check_code(code)
     if not guard.allowed:
@@ -173,34 +185,45 @@ def _cmd_run_python(args: argparse.Namespace) -> int:
         err_type_enum, err_msg = classify(raw, limits)
 
         artifacts_out: list[str] = []
-        if keep_artifacts_dir is not None:
-            keep_artifacts_dir.mkdir(parents=True, exist_ok=True)
-            for src_art in raw.artifacts:
-                sp = Path(src_art)
-                if sp.exists() and sp.is_file() and not sp.is_symlink():
-                    dst = keep_artifacts_dir / sp.name
-                    shutil.copy2(sp, dst)
-                    artifacts_out.append(str(dst))
-        else:
-            artifacts_out = list(raw.artifacts)
-
         result_payload: Any = raw.scalar_result
         tables_out: list[dict[str, Any]] = []
-        result_truncated = False
+        max_rows = max(0, int(args.max_rows))
 
-        if raw.out_path and Path(raw.out_path).exists() and raw.parquet_footer_valid:
-            import pandas as pd
-
-            out_df = pd.read_parquet(raw.out_path)
-            tables_out.append(table_summary_from_df(out_df, name="result_df", path=None))
+        if err_type_enum is None:
             if keep_artifacts_dir is not None:
-                dst_pq = keep_artifacts_dir / "result_df.parquet"
-                shutil.copy2(raw.out_path, dst_pq)
-                artifacts_out.append(str(dst_pq))
-            if result_payload is None:
-                result_payload = out_df
-            else:
-                result_payload = {"value": result_payload, "result_df": out_df}
+                keep_artifacts_dir.mkdir(parents=True, exist_ok=True)
+                out_root = Path(raw.out_path).parent if raw.out_path else (job_dir / "out")
+                for src_art in raw.artifacts:
+                    sp = Path(src_art)
+                    if not (sp.exists() and sp.is_file() and not sp.is_symlink()):
+                        continue
+                    try:
+                        rel = sp.resolve().relative_to(out_root.resolve())
+                    except ValueError:
+                        rel = Path(sp.name)
+                    dst = keep_artifacts_dir / rel
+                    if os.path.islink(dst):
+                        continue
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(sp, dst)
+                    artifacts_out.append(str(dst))
+
+            if raw.out_path and Path(raw.out_path).exists() and raw.parquet_footer_valid:
+                import pandas as pd
+
+                out_df = pd.read_parquet(raw.out_path)
+                tables_out.append(table_summary_from_df(out_df, name="result_df", path=None))
+                if keep_artifacts_dir is not None:
+                    dst_pq = keep_artifacts_dir / "result_df.parquet"
+                    if dst_pq.exists() and str(dst_pq) in artifacts_out:
+                        dst_pq = keep_artifacts_dir / "_result_df.parquet"
+                    if not os.path.islink(dst_pq):
+                        shutil.copy2(raw.out_path, dst_pq)
+                        artifacts_out.append(str(dst_pq))
+                if result_payload is None:
+                    result_payload = out_df
+                else:
+                    result_payload = {"value": result_payload, "result_df": out_df}
 
         if err_type_enum is not None:
             status = "error" if err_type_enum.value == "INFRA_SANDBOX_ERROR" else "failed"
@@ -209,7 +232,7 @@ def _cmd_run_python(args: argparse.Namespace) -> int:
                     status,
                     error=err_msg,
                     error_type=err_type_enum.value,
-                    truncated=bool(raw.stdout_truncated or raw.stderr_truncated),
+                    truncated=bool(raw.stdout_truncated or raw.stderr_truncated or raw.result_truncated),
                     code=code,
                     stdout=raw.stdout,
                     stderr=raw.stderr,
@@ -220,14 +243,14 @@ def _cmd_run_python(args: argparse.Namespace) -> int:
                         "duration_seconds": round(raw.duration_seconds, 4),
                         "peak_memory_bytes": raw.peak_memory_bytes,
                     },
-                    max_rows=int(args.max_rows),
+                    max_rows=max_rows,
                 )
             )
 
         return _emit(
             make_envelope(
                 "ok",
-                truncated=bool(raw.stdout_truncated or raw.stderr_truncated or result_truncated),
+                truncated=bool(raw.stdout_truncated or raw.stderr_truncated or raw.result_truncated),
                 code=code,
                 stdout=raw.stdout,
                 stderr=raw.stderr,
@@ -240,38 +263,56 @@ def _cmd_run_python(args: argparse.Namespace) -> int:
                     "peak_memory_bytes": raw.peak_memory_bytes,
                     "extra_tables": sorted(extra_inputs.keys()),
                 },
-                max_rows=int(args.max_rows),
+                max_rows=max_rows,
             )
         )
 
 
 def _cmd_ask(args: argparse.Namespace) -> int:
-    from core.config import LLMClient, get_settings
-    from core.engine import SandboxEngine
-    from core.envelope import graph_result_to_envelope
-    from src.graph import ask, build_graph
-    from src.nodes import PipelineDeps
+    try:
+        data_path = Path(args.data)
+        detect_format(data_path)
+        if not data_path.exists():
+            raise FileNotFoundError(f"Data file not found: {data_path}")
+        from core.config import LLMClient, get_settings
+        from core.engine import SandboxEngine
+        from core.envelope import graph_result_to_envelope
+        from src.graph import ask, build_graph
+        from src.nodes import PipelineDeps
 
-    settings = get_settings()
-    with tempfile.TemporaryDirectory(prefix="nl2py_ask_") as ws_dir:
-        engine = SandboxEngine(
-            LocalProcBackend(),
-            Path(ws_dir),
-            trust_generated_code=bool(args.trust_generated_code or settings.trust_generated_code),
-        )
-        deps = PipelineDeps(engine=engine, llm_client=LLMClient(settings))
-        graph = build_graph(deps, checkpointer=False)
-        state = ask(
-            graph,
-            query=args.query,
-            dataset_path=str(Path(args.data).resolve()),
-            caller_type="llm",
-            max_retries=min(max(0, int(args.max_retries)), 3),
-            compute_diff=not args.no_diff,
-            require_parquet_output=bool(args.require_parquet),
-            skip_interpret=bool(args.skip_interpret),
-        )
-    return _emit(graph_result_to_envelope(state, max_rows=int(args.max_rows)))
+        settings = get_settings()
+        with tempfile.TemporaryDirectory(prefix="nl2py_ask_") as ws_dir:
+            engine = SandboxEngine(
+                LocalProcBackend(),
+                Path(ws_dir),
+                trust_generated_code=bool(args.trust_generated_code or settings.trust_generated_code),
+            )
+            deps = PipelineDeps(engine=engine, llm_client=LLMClient(settings))
+            graph = build_graph(deps, checkpointer=False)
+            state = ask(
+                graph,
+                query=args.query,
+                dataset_path=str(data_path.resolve()),
+                caller_type="llm",
+                max_retries=min(max(0, int(args.max_retries)), 3),
+                compute_diff=not args.no_diff,
+                require_parquet_output=bool(args.require_parquet),
+                skip_interpret=bool(args.skip_interpret),
+            )
+            # Materialize staged_path preview before temp workspace is deleted.
+            staged = state.get("staged_path")
+            if staged and Path(str(staged)).exists() and state.get("scalar_result") is None and state.get("diff_report") is None:
+                import pandas as pd
+
+                out_df = pd.read_parquet(staged)
+                state["scalar_result"] = out_df
+                state["tables"] = list(state.get("tables") or []) + [table_summary_from_df(out_df, name="result_df")]
+            state["artifacts"] = []
+            if staged:
+                state["staged_path"] = None
+        return _emit(graph_result_to_envelope(state, max_rows=max(0, int(args.max_rows))))
+    except Exception as exc:
+        return _emit(make_envelope("error", error=str(exc), error_type=type(exc).__name__))
 
 
 def _cmd_mcp(_args: argparse.Namespace) -> int:

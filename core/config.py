@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import random
+import re
 import threading
 import time
 import urllib.error
@@ -219,7 +220,10 @@ def _default_transport(
     try:
         with urllib.request.urlopen(req, timeout=timeout_seconds) as resp:
             raw_body = resp.read().decode("utf-8", errors="replace")
-            parsed = json.loads(raw_body) if raw_body else {}
+            try:
+                parsed = json.loads(raw_body) if raw_body else {}
+            except json.JSONDecodeError as exc:
+                raise LLMClientError(f"LLM returned invalid JSON: {exc}") from exc
             resp_headers = {k.lower(): v for k, v in resp.headers.items()}
             return int(resp.status), resp_headers, parsed
     except urllib.error.HTTPError as exc:
@@ -252,13 +256,18 @@ def _is_retryable_status(status_code: int) -> bool:
     return status_code == 429 or 500 <= status_code <= 599
 
 
+_DAILY_QUOTA_RE = re.compile(
+    r"(?:requests\s*per\s*day|requests_per_day|requestsperday|per\s+day|per_day|\brpd\b)",
+    re.IGNORECASE,
+)
+
+
 def _is_daily_quota_429(body: Mapping[str, Any], retry_after: float | None) -> bool:
     """Detect daily-quota 429 responses that should rotate keys immediately."""
-    if retry_after is not None and retry_after > 60.0:
+    if retry_after is not None and retry_after > 300.0:
         return True
-    blob = json.dumps(body).lower()
-    markers = ("perday", "per day", "per_day", "rpd", "requests per day")
-    return any(marker in blob for marker in markers)
+    blob = json.dumps(body)
+    return bool(_DAILY_QUOTA_RE.search(blob))
 
 
 class LLMClient:
@@ -302,17 +311,29 @@ class LLMClient:
     def settings(self) -> Settings:
         return self._settings
 
+    def _clear_rolled_exhausted_locked(self) -> None:
+        for idx in list(self._exhausted_keys):
+            if self._rpd_counters[idx].used == 0 and self._rpd_counters[idx].remaining > 0:
+                self._exhausted_keys.discard(idx)
+
     @property
     def rpd_used(self) -> int:
         return sum(counter.used for counter in self._rpd_counters)
 
     @property
     def rpd_remaining(self) -> int:
-        return sum(counter.remaining for counter in self._rpd_counters)
+        with self._key_lock:
+            self._clear_rolled_exhausted_locked()
+            return sum(
+                counter.remaining
+                for idx, counter in enumerate(self._rpd_counters)
+                if idx not in self._exhausted_keys
+            )
 
     @property
     def exhausted_key_count(self) -> int:
         with self._key_lock:
+            self._clear_rolled_exhausted_locked()
             return len(self._exhausted_keys)
 
     def _endpoint_url(self) -> str:
@@ -327,22 +348,32 @@ class LLMClient:
             headers["Authorization"] = f"Bearer {resolved}"
         return headers
 
-    def _current_key_slot(self) -> tuple[int, str, DailyRPDCounter, TokenBucket]:
+    def _current_key_slot(
+        self,
+        *,
+        skip_indices: set[int] | None = None,
+    ) -> tuple[int, str, DailyRPDCounter, TokenBucket]:
         with self._key_lock:
+            self._clear_rolled_exhausted_locked()
             slot_count = len(self._rpd_counters)
-            # Clear exhausted flags if a slot rolled into a new UTC day with remaining budget.
-            for idx in list(self._exhausted_keys):
-                if self._rpd_counters[idx].remaining > 0 and self._rpd_counters[idx].used == 0:
-                    self._exhausted_keys.discard(idx)
+            skipped = skip_indices or set()
             for offset in range(slot_count):
                 idx = (self._key_index + offset) % slot_count
-                if idx not in self._exhausted_keys:
+                if idx not in self._exhausted_keys and idx not in skipped:
                     self._key_index = idx
                     self._rpd = self._rpd_counters[idx]
                     self._bucket = self._buckets[idx]
                     key = self._api_keys[idx] if self._api_keys else ""
                     return idx, key, self._rpd_counters[idx], self._buckets[idx]
             raise DailyRateLimitExceeded("All configured LLM API keys are exhausted for this run")
+
+    def _next_transient_key_exists(self, tried_keys: set[int]) -> bool:
+        with self._key_lock:
+            self._clear_rolled_exhausted_locked()
+            return any(
+                idx not in self._exhausted_keys and idx not in tried_keys
+                for idx in range(len(self._rpd_counters))
+            )
 
     def _mark_key_exhausted(self, failed_idx: int) -> bool:
         """Mark a key dead for the rest of the run; return True if another healthy key exists."""
@@ -389,14 +420,14 @@ class LLMClient:
 
         url = self._endpoint_url()
         last_error: LLMClientError | None = None
-        keys_tried = 0
+        tried_keys: set[int] = set()
         max_key_attempts = max(1, len(self._api_keys))
 
-        while keys_tried < max_key_attempts:
-            key_idx, api_key, rpd_counter, bucket = self._current_key_slot()
+        while len(tried_keys) < max_key_attempts:
+            key_idx, api_key, rpd_counter, bucket = self._current_key_slot(skip_indices=tried_keys)
+            tried_keys.add(key_idx)
             headers = self._headers(api_key)
             rotate_key = False
-            keys_tried += 1
 
             for attempt in range(self._settings.llm_max_retries + 1):
                 try:
@@ -427,6 +458,8 @@ class LLMClient:
                     continue
 
                 if 200 <= status < 300:
+                    if not isinstance(body, dict):
+                        raise LLMClientError("LLM returned non-object JSON response")
                     return body
 
                 retry_after = _parse_retry_after(resp_headers)
@@ -451,7 +484,8 @@ class LLMClient:
                     ) from last_error
 
                 if attempt >= self._settings.llm_max_retries:
-                    if status == 429 and self._mark_key_exhausted(key_idx):
+                    # Transient 429: rotate only for THIS call; do not permanently poison the key.
+                    if status == 429 and self._next_transient_key_exists(tried_keys):
                         rotate_key = True
                         break
                     raise last_error

@@ -627,3 +627,27 @@ class TestConfigAndLLMClient:
         with pytest.raises(DailyRateLimitExceeded):
             client.complete([{"role": "user", "content": "hi"}])
         assert client.exhausted_key_count == 2
+
+    def test_transient_429_does_not_poison_key_or_block_fallback(self) -> None:
+        calls: list[tuple[str, str]] = []
+
+        def transport(url: str, headers: Any, payload: dict[str, Any], timeout: float) -> Any:
+            calls.append((payload["model"], headers.get("Authorization", "")))
+            if payload["model"] == "primary":
+                return (429, {}, {"error": "rate limit", "request_id": "req_aRpd99"})
+            return (200, {}, {"choices": [{"message": {"content": "from-fallback"}}]})
+
+        settings = Settings(
+            _env_file=None,
+            llm_api_key=SecretStr("only-key"),
+            llm_model="primary",
+            fallback_model="backup",
+            llm_rpm=6000.0,
+            llm_rpd_cap=10,
+            llm_max_retries=0,
+            llm_base_backoff_seconds=0.0,
+        )
+        client = LLMClient(settings, transport=transport, sleep_fn=lambda _: None)
+        assert client.complete([{"role": "user", "content": "hi"}]) == "from-fallback"
+        assert client.exhausted_key_count == 0
+        assert calls == [("primary", "Bearer only-key"), ("backup", "Bearer only-key")]

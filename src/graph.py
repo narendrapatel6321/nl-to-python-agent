@@ -33,12 +33,11 @@ class BoundedMemorySaver(MemorySaver):
         while len(self._order) > self._max_threads:
             evicted, _ = self._order.popitem(last=False)
             self.storage.pop(evicted, None)
-            self.writes = {
-                k: v for k, v in self.writes.items() if k[0] != evicted
-            }
-            self.blobs = {
-                k: v for k, v in self.blobs.items() if k[0] != evicted
-            }
+            # Delete in place to preserve MemorySaver's defaultdict factories.
+            for k in [key for key in self.writes if key[0] == evicted]:
+                self.writes.pop(k, None)
+            for k in [key for key in self.blobs if key[0] == evicted]:
+                self.blobs.pop(k, None)
 
     def put(self, config: Any, checkpoint: Any, metadata: Any, new_versions: Any) -> Any:
         thread_id = (config.get("configurable") or {}).get("thread_id")
@@ -63,7 +62,11 @@ def _route_after_guard(state: AgentState) -> str:
 
 def _route_after_execute(state: AgentState) -> str:
     if state.get("status") == "running":
-        if state.get("last_error_type") == ErrorTaxonomy.INFRA_SANDBOX_ERROR.value:
+        last_msg = str(state.get("last_error_message") or "")
+        if (
+            state.get("last_error_type") == ErrorTaxonomy.INFRA_SANDBOX_ERROR.value
+            and "DIFF_ENGINE_FAILED:" not in last_msg
+        ):
             return "execute"
         return "generate"
     return END

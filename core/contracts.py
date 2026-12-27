@@ -89,6 +89,7 @@ class ExecutionLimits(BaseModel):
     max_parquet_rows: int = Field(default=10_000_000, gt=0)
     max_parquet_columns: int = Field(default=1_000, gt=0)
     max_stdio_bytes: int = Field(default=256 * 1024, gt=0)
+    max_result_json_bytes: int = Field(default=5 * 1024 * 1024, gt=0)
     max_artifacts: int = Field(default=20, gt=0)
     max_artifact_bytes: int = Field(default=10 * 1024 * 1024, gt=0)
 
@@ -123,6 +124,7 @@ class RawOutcome(BaseModel):
     require_parquet_output: bool = True
     result_json_path: str | None = None
     scalar_result: object = None
+    result_truncated: bool = False
     artifacts: list[str] = Field(default_factory=list)
 
 
@@ -253,6 +255,7 @@ class ExecSuccess(BaseModel):
     output_sha256: str | None = None
     output_size_bytes: int = Field(default=0, ge=0)
     scalar_result: object = None
+    result_truncated: bool = False
     stdout: str = ""
     stderr: str = ""
     stdout_truncated: bool = False
@@ -363,6 +366,7 @@ class SandboxBackend(Protocol):
         limits: ExecutionLimits,
         *,
         cancel_event: threading.Event | None = None,
+        require_parquet_output: bool = True,
     ) -> RawOutcome:
         """Execute generated code in the sandbox and return host-observed facts."""
         ...
@@ -378,6 +382,7 @@ class ClarificationRequired(BaseModel):
     options: list[str] = Field(default_factory=list)
     spec_summary: str = ""
     ambiguities: list[str] = Field(default_factory=list)
+    trigger: str | None = None
 
 
 class IntentInterpretation(BaseModel):

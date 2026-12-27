@@ -27,7 +27,6 @@ from core.contracts import (
     SandboxCapabilities,
     classify,
 )
-from core.diff_engine import DiffReport, diff_parquet
 from core.fs_utils import make_writable_tree, open_regular_file_nofollow, sha256_file
 
 ProposalStatus = Literal["STAGED", "COMMITTED", "FAILED", "POLICY_DENIED"]
@@ -129,7 +128,7 @@ class ProposalResult(BaseModel):
     staged_sha256: str | None = None
     input_sha256: str
     code_sha256: str
-    diff_report: DiffReport | None = None
+    diff_report: Any = None
 
 
 class CommitResult(BaseModel):
@@ -200,6 +199,14 @@ class SandboxEngine:
     @property
     def db_path(self) -> Path:
         return self._db_path
+
+    @property
+    def backend(self) -> SandboxBackend:
+        return self._backend
+
+    @property
+    def trust_generated_code(self) -> bool:
+        return self._trust_generated_code
 
     @property
     def capabilities(self) -> SandboxCapabilities:
@@ -369,8 +376,9 @@ class SandboxEngine:
         proposal_id = uuid.uuid4().hex
         active_limits = limits or self._default_limits
         caps = self.capabilities
-        input_path = Path(input_parquet_path).resolve()
-        input_sha = sha256_file(input_path)
+        input_raw = Path(input_parquet_path)
+        input_sha = sha256_file(input_raw)
+        input_path = input_raw.resolve()
         code_sha = _sha256_text(code)
 
         if parent_snapshot_id is not None and self.get_snapshot(parent_snapshot_id) is None:
@@ -459,7 +467,7 @@ class SandboxEngine:
                 peak_memory_bytes=raw.peak_memory_bytes,
             )
 
-        diff_report: DiffReport | None = None
+        diff_report: Any = None
         should_diff = (
             compute_diff
             and raw.out_path is not None
@@ -467,6 +475,8 @@ class SandboxEngine:
             and input_path.suffix.lower() == ".parquet"
         )
         if should_diff:
+            from core.diff_engine import diff_parquet
+
             assert raw.out_path is not None
             staged_out = Path(raw.out_path)
             limit_mb = max(1, active_limits.memory_limit_bytes // (1024 * 1024))
@@ -505,6 +515,7 @@ class SandboxEngine:
             output_sha256=raw.out_sha256,
             output_size_bytes=raw.out_size_bytes,
             scalar_result=raw.scalar_result,
+            result_truncated=raw.result_truncated,
             stdout=raw.stdout,
             stderr=raw.stderr,
             stdout_truncated=raw.stdout_truncated,
@@ -563,6 +574,8 @@ class SandboxEngine:
                 f"Proposal {proposal_id} cannot be committed from status '{row['status']}'"
             )
 
+        if not row["staged_path"] or not row["staged_sha256"]:
+            raise ValueError(f"Proposal {proposal_id} has no staged Parquet artifact to commit")
         recorded_sha = str(row["staged_sha256"])
         if expected_sha256 is not None and expected_sha256 != recorded_sha:
             raise ValueError(
@@ -732,6 +745,8 @@ class SandboxEngine:
             if sha_match:
                 data_eq = True
             else:
+                from core.diff_engine import diff_parquet
+
                 diff = diff_parquet(snap_path, Path(raw.out_path))
                 data_eq = (
                     diff.before_row_count == diff.after_row_count

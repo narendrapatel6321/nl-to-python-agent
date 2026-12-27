@@ -263,12 +263,23 @@ def _llm_interpret(llm_client: LLMClient, state: AgentState, profile: DatasetPro
 
 
 def _llm_generate(llm_client: LLMClient, state: AgentState) -> tuple[str, dict[str, int]]:
+    require_parquet = bool(state.get("require_parquet_output", True))
+    if require_parquet:
+        output_rule = (
+            "An input DataFrame named `df` is preloaded. Assign your final output DataFrame to `result_df`. "
+        )
+    else:
+        output_rule = (
+            "An input DataFrame named `df` is preloaded (`pd` and `np` are NOT preloaded — import them explicitly). "
+            "Assign your final answer (dict/scalar/list) to `result` and also print any requested formatted output. "
+            "Only assign `result_df` if the task asks for a transformed table. "
+        )
     system_prompt = (
         "Generate ONLY safe, standalone Python/Pandas code. "
         "Allowed imports ONLY: pandas, numpy, scipy, math, statistics, matplotlib. "
-        "Do NOT import os, sys, subprocess, socket, pathlib, call open/eval/exec/__import__/type, "
-        "or call file I/O or query methods (read_csv, to_parquet, savefig, query, etc.). "
-        "An input DataFrame named `df` is preloaded. Assign your final output DataFrame to `result_df`. "
+        "Do NOT import os, sys, io, subprocess, socket, pathlib, use wildcard imports, call open/eval/exec/__import__/type, "
+        "or call file I/O or query methods (read_csv, to_parquet, query, etc.). "
+        f"{output_rule}"
         "Output pure Python code only."
     )
     profile_json = _compact_profile_for_prompt(state.get("dataset_profile") or {})
@@ -312,9 +323,9 @@ def _llm_generate(llm_client: LLMClient, state: AgentState) -> tuple[str, dict[s
     content = raw_content if isinstance(raw_content, str) else ""
     usage = response.get("usage") or {}
     token_delta = {
-        "prompt_tokens": int(usage.get("prompt_tokens", 0)),
-        "completion_tokens": int(usage.get("completion_tokens", 0)),
-        "total_tokens": int(usage.get("total_tokens", 0)),
+        "prompt_tokens": int(usage.get("prompt_tokens") or 0),
+        "completion_tokens": int(usage.get("completion_tokens") or 0),
+        "total_tokens": int(usage.get("total_tokens") or 0),
     }
     return _strip_code_fences(content), token_delta
 
@@ -620,6 +631,7 @@ def make_nodes(deps: PipelineDeps) -> dict[str, Callable[[AgentState], dict[str,
                 "staged_sha256": prop.staged_sha256,
                 "diff_report": prop.diff_report.model_dump() if prop.diff_report else None,
                 "scalar_result": exec_ok.scalar_result if exec_ok else None,
+                "result_truncated": bool(exec_ok.result_truncated) if exec_ok else False,
                 "stdout": exec_ok.stdout if exec_ok else "",
                 "stderr": exec_ok.stderr if exec_ok else "",
                 "stdout_truncated": bool(exec_ok.stdout_truncated) if exec_ok else False,

@@ -119,6 +119,13 @@ class TestMultiFormatDataAndScalarExecution:
         with pytest.raises(ValueError, match="Unsupported"):
             detect_format(tmp_path / "evil.exe")
 
+    def test_duplicate_column_headers_do_not_crash_profiler(self, tmp_path: Path) -> None:
+        dup_csv = tmp_path / "dup.csv"
+        dup_csv.write_text("a,a,b\n1,2,3\n4,5,6\n", encoding="utf-8")
+        prof = profile_dataset(dup_csv)
+        assert prof.row_count == 2
+        assert prof.column_count == 3
+
     def test_csv_scalar_result_without_parquet_output(self, tmp_path: Path) -> None:
         csv_p = tmp_path / "sales.csv"
         pd.DataFrame({"amount": [10.0, 20.0, 30.0]}).to_csv(csv_p, index=False)
@@ -193,6 +200,12 @@ class TestGraphReliabilityFixes:
         assert "t1" not in saver.storage
         assert "t2" in saver.storage
         assert "t3" in saver.storage
+        # Must preserve defaultdict factory after eviction so put_writes() does not KeyError
+        saver.put_writes(
+            {"configurable": {"thread_id": "t2", "checkpoint_ns": "", "checkpoint_id": "cp-t2"}},
+            [("ch", "val")],
+            "task-1",
+        )
 
     def test_stale_profile_refreshed_on_file_change(self, tmp_path: Path) -> None:
         csv_p = tmp_path / "changing.csv"

@@ -11,7 +11,7 @@ import pyarrow.parquet as pq
 from pydantic import BaseModel, ConfigDict, Field
 
 from core.data_loader import detect_format, load_dataframe
-from core.fs_utils import PARQUET_MAGIC, open_regular_file_nofollow
+from core.fs_utils import open_regular_file_nofollow
 
 DEFAULT_STRING_SENTINELS: frozenset[str] = frozenset(
     {
@@ -201,12 +201,12 @@ def _profile_dataframe(
     import pandas as pd
 
     col_names = [str(c) for c in df.columns]
-    col_types = [str(df[c].dtype) for c in df.columns]
+    col_types = [str(df.iloc[:, i].dtype) for i in range(len(col_names))]
     total_rows = int(len(df))
     column_profiles: list[ColumnProfile] = []
 
-    for i, col in enumerate(df.columns):
-        series = df[col]
+    for i in range(len(col_names)):
+        series = df.iloc[:, i]
         n_null = int(series.isna().sum())
         non_null = total_rows - n_null
         val_counter: Counter[str] = Counter()

@@ -31,10 +31,10 @@ def to_json_safe(
     if _depth > 8:
         return "<max_depth>", True
 
-    if value is None:
-        return None, False
-    if isinstance(value, bool):
+    if value is None or isinstance(value, bool):
         return value, False
+    if value is pd.NaT:
+        return None, False
     if isinstance(value, (np.bool_,)):
         return bool(value), False
     if isinstance(value, (int, np.integer)):
@@ -54,6 +54,12 @@ def to_json_safe(
         except (OverflowError, ValueError):
             pass
         return str(value), False
+    try:
+        if not isinstance(value, (pd.DataFrame, pd.Series, np.ndarray, Mapping, list, tuple, set, frozenset)):
+            if pd.isna(value):
+                return None, False
+    except (TypeError, ValueError):
+        pass
     if isinstance(value, (pd.Timestamp, dt.datetime, dt.date, dt.time)):
         return value.isoformat(), False
     if isinstance(value, (bytes, bytearray, memoryview)):
@@ -66,8 +72,9 @@ def to_json_safe(
         return value, False
 
     if isinstance(value, pd.DataFrame):
-        truncated = len(value) > max_rows
-        preview = value.head(max_rows)
+        clamped_rows = max(0, max_rows)
+        truncated = len(value) > clamped_rows
+        preview = value.head(clamped_rows)
         rows: list[dict[str, Any]] = []
         for record in preview.to_dict(orient="records"):
             safe_row: dict[str, Any] = {}
@@ -184,9 +191,10 @@ def make_envelope(
     meta: dict[str, Any] | None = None,
     max_rows: int = DEFAULT_MAX_ROWS,
 ) -> dict[str, Any]:
-    """Construct a unified JSON-serializable tool envelope matching Repo 1 conventions."""
-    safe_result, result_truncated = to_json_safe(result, max_rows=max_rows)
-    safe_meta, meta_truncated = to_json_safe(meta or {}, max_rows=max_rows)
+    """Construct a unified JSON-serializable tool envelope shared across CLI, graph, and MCP."""
+    clamped_rows = max(0, max_rows)
+    safe_result, result_truncated = to_json_safe(result, max_rows=clamped_rows)
+    safe_meta, meta_truncated = to_json_safe(meta or {}, max_rows=clamped_rows)
     return {
         "status": status,
         "error": error,
@@ -224,7 +232,6 @@ def graph_result_to_envelope(
         error_type = None
     elif raw_status == "needs_clarification":
         status = "clarification_required"
-        clar = state.get("clarification_required") or {}
         error = None
         error_type = None
     elif last_error_type == "INFRA_SANDBOX_ERROR" or raw_status == "error":
@@ -238,7 +245,11 @@ def graph_result_to_envelope(
 
     result_payload: Any = state.get("scalar_result")
     staged_path = state.get("staged_path")
-    truncated = bool(state.get("stdout_truncated") or state.get("stderr_truncated"))
+    truncated = bool(
+        state.get("stdout_truncated")
+        or state.get("stderr_truncated")
+        or state.get("result_truncated")
+    )
 
     if result_payload is None and state.get("diff_report") is not None:
         result_payload = state.get("diff_report")

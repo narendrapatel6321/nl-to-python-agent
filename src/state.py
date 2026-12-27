@@ -29,6 +29,7 @@ class AgentState(TypedDict, total=False):
     staged_sha256: str | None
     diff_report: dict[str, Any] | None
     scalar_result: Any
+    result_truncated: bool
     stdout: str
     stderr: str
     stdout_truncated: bool
@@ -91,6 +92,7 @@ def make_initial_state(
         staged_sha256=None,
         diff_report=None,
         scalar_result=None,
+        result_truncated=False,
         stdout="",
         stderr="",
         stdout_truncated=False,
