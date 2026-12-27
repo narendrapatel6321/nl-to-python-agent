@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from collections import OrderedDict
 from typing import Any
 
 from langgraph.checkpoint.memory import MemorySaver
@@ -12,6 +13,38 @@ from langgraph.types import Command
 from core.contracts import MAX_RETRIES_SEMANTIC, CallerType, ErrorTaxonomy
 from src.nodes import PipelineDeps, make_nodes
 from src.state import AgentState, make_initial_state
+
+
+class BoundedMemorySaver(MemorySaver):
+    """MemorySaver with LRU thread eviction to prevent unbounded RAM growth."""
+
+    def __init__(self, *, max_threads: int = 100) -> None:
+        super().__init__()
+        self._max_threads = max(1, max_threads)
+        self._order: OrderedDict[str, None] = OrderedDict()
+
+    def _touch(self, thread_id: str | None) -> None:
+        if not thread_id:
+            return
+        if thread_id in self._order:
+            self._order.move_to_end(thread_id)
+        else:
+            self._order[thread_id] = None
+        while len(self._order) > self._max_threads:
+            evicted, _ = self._order.popitem(last=False)
+            self.storage.pop(evicted, None)
+            self.writes = {
+                k: v for k, v in self.writes.items() if k[0] != evicted
+            }
+            self.blobs = {
+                k: v for k, v in self.blobs.items() if k[0] != evicted
+            }
+
+    def put(self, config: Any, checkpoint: Any, metadata: Any, new_versions: Any) -> Any:
+        thread_id = (config.get("configurable") or {}).get("thread_id")
+        result = super().put(config, checkpoint, metadata, new_versions)
+        self._touch(str(thread_id) if thread_id is not None else None)
+        return result
 
 
 def _route_after_confirm(state: AgentState) -> str:
@@ -66,7 +99,9 @@ def build_graph(deps: PipelineDeps, *, checkpointer: Any | None = None) -> Any:
         {"generate": "generate", "execute": "execute", END: END},
     )
 
-    saver = checkpointer if checkpointer is not None else MemorySaver()
+    if checkpointer is False:
+        return workflow.compile()
+    saver = checkpointer if checkpointer is not None else BoundedMemorySaver()
     return workflow.compile(checkpointer=saver)
 
 
@@ -81,6 +116,9 @@ def ask(
     max_retries: int = MAX_RETRIES_SEMANTIC,
     key_columns: list[str] | None = None,
     dtype_expectations: dict[str, str] | None = None,
+    compute_diff: bool = True,
+    require_parquet_output: bool = True,
+    skip_interpret: bool = False,
 ) -> dict[str, Any]:
     """Start a pipeline run and return the resulting state dict (or interrupt payload)."""
     active_thread_id = thread_id or uuid.uuid4().hex
@@ -93,6 +131,9 @@ def ask(
         max_retries=max_retries,
         key_columns=key_columns,
         dtype_expectations=dtype_expectations,
+        compute_diff=compute_diff,
+        require_parquet_output=require_parquet_output,
+        skip_interpret=skip_interpret,
     )
     config = {"configurable": {"thread_id": active_thread_id}}
     result = dict(graph.invoke(initial_state, config=config))

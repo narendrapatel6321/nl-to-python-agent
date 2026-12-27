@@ -8,12 +8,13 @@ import re
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Literal
 
 from langgraph.types import interrupt
 
 from core.ast_guard import check_code
-from core.config import LLMClient
+from core.config import LLMClient, LLMClientError
 from core.contracts import (
     MAX_RETRIES_INFRA,
     MAX_RETRIES_SEMANTIC,
@@ -25,8 +26,9 @@ from core.contracts import (
     classify,
     error_signature,
 )
+from core.data_loader import file_fingerprint
 from core.engine import SandboxEngine
-from core.profiler import DatasetProfile, profile_parquet
+from core.profiler import DatasetProfile, profile_dataset
 from src.state import AgentState
 
 InterpretFn = Callable[[AgentState, DatasetProfile], IntentInterpretation]
@@ -57,8 +59,16 @@ def _extract_json_object(text: str) -> dict[str, Any]:
     candidate = match.group(1).strip() if match else text.strip()
     try:
         parsed = json.loads(candidate)
-    except json.JSONDecodeError as exc:
-        raise ValueError(f"LLM intent response was not valid JSON: {exc}") from exc
+    except json.JSONDecodeError as first_exc:
+        start = candidate.find("{")
+        end = candidate.rfind("}")
+        if start != -1 and end > start:
+            try:
+                parsed = json.loads(candidate[start : end + 1])
+            except json.JSONDecodeError:
+                raise ValueError(f"LLM intent response was not valid JSON: {first_exc}") from first_exc
+        else:
+            raise ValueError(f"LLM intent response was not valid JSON: {first_exc}") from first_exc
     if not isinstance(parsed, dict):
         raise ValueError("LLM intent response must be a JSON object")
     return parsed
@@ -136,15 +146,18 @@ def _heuristic_interpret(state: AgentState, profile: DatasetProfile) -> IntentIn
     date_hint: Literal["DMY", "MDY", "ISO", "unknown"] | None = None
 
     if not human_response:
+        asks_about_date = bool(re.search(r"\bdates?\b", lower_q))
         for col in profile.columns:
             has_slash_date = any(_SLASH_DATE_SHAPE_RE.match(sc.shape) for sc in col.shape_clusters)
-            if has_slash_date and ("date" in lower_q or col.name.lower() in lower_q):
+            col_mentioned = col.name.lower() in lower_q
+            if has_slash_date and (col_mentioned or asks_about_date):
                 if "dd/mm" not in lower_q and "mm/dd" not in lower_q and "dmy" not in lower_q and "mdy" not in lower_q:
                     ambiguities.append(f"Column '{col.name}' has ambiguous slash dates (DD/MM vs MM/DD).")
                     questions.append(f"Are dates in column '{col.name}' formatted as DD/MM/YYYY or MM/DD/YYYY?")
                     date_hint = "unknown"
 
-        if lower_q in _VAGUE_QUERY_TERMS:
+        normalized_q = re.sub(r"[^\w\s]", "", lower_q).strip()
+        if normalized_q in _VAGUE_QUERY_TERMS:
             ambiguities.append("Query does not specify a concrete target metric, column, or transformation.")
             questions.append("Which columns and transformation/metric should be computed?")
 
@@ -195,14 +208,22 @@ def _llm_interpret(llm_client: LLMClient, state: AgentState, profile: DatasetPro
         f"Human clarification (if any): {state.get('human_response') or 'None'}\n"
         f"Dataset profile:\n{profile_summary}\n"
     )
-    raw_text = llm_client.complete(
-        [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt},
-        ],
-        temperature=0.0,
-    )
-    parsed = _extract_json_object(raw_text)
+    messages = [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": user_prompt},
+    ]
+    raw_text = llm_client.complete(messages)
+    try:
+        parsed = _extract_json_object(raw_text)
+    except ValueError:
+        retry_text = llm_client.complete(
+            [
+                *messages,
+                {"role": "assistant", "content": raw_text},
+                {"role": "user", "content": "Return ONLY a valid JSON object with the required keys."},
+            ]
+        )
+        parsed = _extract_json_object(retry_text)
     raw_conf = parsed.get("confidence")
     confidence = 0.5 if raw_conf is None else max(0.0, min(1.0, float(raw_conf)))
 
@@ -282,11 +303,12 @@ def _llm_generate(llm_client: LLMClient, state: AgentState) -> tuple[str, dict[s
         [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt},
-        ],
-        temperature=0.0,
+        ]
     )
     choices = response.get("choices") or []
-    raw_content = (choices[0].get("message") or {}).get("content") if choices else None
+    if not choices:
+        raise LLMClientError("LLM response contained no choices")
+    raw_content = (choices[0].get("message") or {}).get("content")
     content = raw_content if isinstance(raw_content, str) else ""
     usage = response.get("usage") or {}
     token_delta = {
@@ -314,12 +336,23 @@ def make_nodes(deps: PipelineDeps) -> dict[str, Callable[[AgentState], dict[str,
     def interpret(state: AgentState) -> dict[str, Any]:
         t0 = time.monotonic()
         raw_profile = state.get("dataset_profile")
-        if raw_profile:
+        current_fp = file_fingerprint(state["dataset_path"])
+        if raw_profile and state.get("dataset_fingerprint") == current_fp:
             profile = DatasetProfile.model_validate(raw_profile)
         else:
-            profile = profile_parquet(state["dataset_path"])
+            profile = profile_dataset(state["dataset_path"])
 
-        if deps.interpret_fn is not None:
+        if state.get("skip_interpret"):
+            intent = IntentInterpretation(
+                original_query=state["query"],
+                objective=state["query"],
+                target_columns=[c.name for c in profile.columns],
+                requires_clarification=False,
+                in_my_own_words=state["query"],
+                caller_type=state.get("caller_type", "llm"),
+                confidence=1.0,
+            )
+        elif deps.interpret_fn is not None:
             intent = deps.interpret_fn(state, profile)
         elif deps.llm_client is not None:
             intent = _llm_interpret(deps.llm_client, state, profile)
@@ -327,8 +360,18 @@ def make_nodes(deps: PipelineDeps) -> dict[str, Callable[[AgentState], dict[str,
             intent = _heuristic_interpret(state, profile)
 
         elapsed = float(state.get("latency_seconds", 0.0)) + (time.monotonic() - t0)
+        tables = [
+            {
+                "name": Path(state["dataset_path"]).stem,
+                "path": state["dataset_path"],
+                "row_count": profile.row_count,
+                "column_count": profile.column_count,
+            }
+        ]
         return {
+            "dataset_fingerprint": current_fp,
             "dataset_profile": profile.model_dump(),
+            "tables": tables,
             "intent": intent.model_dump(),
             "latency_seconds": elapsed,
             "execution_trace": _append_trace(
@@ -564,15 +607,24 @@ def make_nodes(deps: PipelineDeps) -> dict[str, Callable[[AgentState], dict[str,
             pre_approved=bool(state.get("pre_approved", False)),
             key_columns=state.get("key_columns"),
             dtype_expectations=state.get("dtype_expectations"),
+            compute_diff=bool(state.get("compute_diff", True)),
+            require_parquet_output=bool(state.get("require_parquet_output", True)),
         )
         elapsed = float(state.get("latency_seconds", 0.0)) + (time.monotonic() - t0)
 
         if prop.status == "STAGED":
+            exec_ok = prop.exec_success
             return {
                 "proposal_id": prop.proposal_id,
                 "staged_path": prop.staged_path,
                 "staged_sha256": prop.staged_sha256,
                 "diff_report": prop.diff_report.model_dump() if prop.diff_report else None,
+                "scalar_result": exec_ok.scalar_result if exec_ok else None,
+                "stdout": exec_ok.stdout if exec_ok else "",
+                "stderr": exec_ok.stderr if exec_ok else "",
+                "stdout_truncated": bool(exec_ok.stdout_truncated) if exec_ok else False,
+                "stderr_truncated": bool(exec_ok.stderr_truncated) if exec_ok else False,
+                "artifacts": list(exec_ok.artifacts) if exec_ok else [],
                 "status": "succeeded",
                 "last_error_type": None,
                 "last_error_message": None,

@@ -431,13 +431,13 @@ class TestMCPServerExposure:
 
         tools = asyncio.run(server.list_tools())
         tool_map = {t.name: t for t in tools}
-        assert set(tool_map.keys()) == {"inspect_dataset", "query_python_agent"}
+        assert set(tool_map.keys()) == {"inspect_dataset", "run_python_code", "query_python_agent"}
 
         q_props = tool_map["query_python_agent"].input_schema.get("properties", {})
         forbidden_params = {"pre_approved", "trust_generated_code", "approve", "caller_type", "override"}
         assert forbidden_params.isdisjoint(q_props.keys())
 
-        # Ambiguous query via MCP must return non-blocking ClarificationRequired locked to caller_type="llm"
+        # Ambiguous query via MCP must return non-blocking clarification_required envelope locked to caller_type="llm"
         result = asyncio.run(
             server.call_tool(
                 "query_python_agent",
@@ -446,18 +446,19 @@ class TestMCPServerExposure:
         )
         assert not result.is_error
         payload = result.structured_content or json.loads(result.content[0].text)
-        assert payload["caller_type"] == "llm"
-        assert payload["status"] == "needs_clarification"
-        assert payload["clarification_required"] is not None
+        assert payload["status"] == "clarification_required"
+        assert payload["meta"]["caller_type"] == "llm"
+        assert payload["clarification"] is not None
 
-        # inspect_dataset returns host-derived profile and enforces bounds + root confinement
+        # inspect_dataset returns unified envelope wrapping host-derived profile and enforces bounds + root confinement
         inspect_res = asyncio.run(
             server.call_tool("inspect_dataset", {"dataset_path": str(data), "top_k": 2, "sample_rows": 2})
         )
         assert not inspect_res.is_error
         inspect_payload = inspect_res.structured_content or json.loads(inspect_res.content[0].text)
-        assert inspect_payload["row_count"] == 3
-        assert inspect_payload["column_count"] == 3
+        assert inspect_payload["status"] == "ok"
+        assert inspect_payload["result"]["row_count"] == 3
+        assert inspect_payload["result"]["column_count"] == 3
 
         from src.mcp_server import _validate_dataset_path
 

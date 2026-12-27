@@ -362,6 +362,8 @@ class SandboxEngine:
         key_columns: Sequence[str] | None = None,
         dtype_expectations: Mapping[str, str] | None = None,
         cancel_event: threading.Event | None = None,
+        compute_diff: bool = True,
+        require_parquet_output: bool = True,
     ) -> ProposalResult:
         """Execute generated code in a staging job dir without mutating canonical snapshots."""
         proposal_id = uuid.uuid4().hex
@@ -436,6 +438,7 @@ class SandboxEngine:
             job_dir,
             active_limits,
             cancel_event=cancel_event,
+            require_parquet_output=require_parquet_output,
         )
         err_type, err_msg = classify(raw, active_limits)
         if err_type is not None:
@@ -456,45 +459,56 @@ class SandboxEngine:
                 peak_memory_bytes=raw.peak_memory_bytes,
             )
 
-        assert raw.out_path is not None and raw.out_sha256 is not None
-        staged_out = Path(raw.out_path)
-        limit_mb = max(1, active_limits.memory_limit_bytes // (1024 * 1024))
-        diff_mem_mb = min(256, max(64, limit_mb // 4))
-        try:
-            diff_report = diff_parquet(
-                input_path,
-                staged_out,
-                key_columns=key_columns,
-                memory_limit=f"{diff_mem_mb}MB",
-                dtype_expectations=dtype_expectations,
-            )
-        except Exception as exc:
-            self._safe_cleanup(job_dir)
-            diff_raw = RawOutcome(host_error=f"DIFF_ENGINE_FAILED: {exc}", duration_seconds=raw.duration_seconds)
-            diff_err_type, diff_err_msg = classify(diff_raw, active_limits)
-            assert diff_err_type is not None
-            return self._finalize_failure(
-                proposal_id=proposal_id,
-                status="FAILED",
-                caller_type=caller_type,
-                input_path=input_path,
-                input_sha=input_sha,
-                parent_snapshot_id=parent_snapshot_id,
-                code=code,
-                code_sha=code_sha,
-                failure=ExecFailure.from_classification(diff_raw, diff_err_type, diff_err_msg),
-                caps=caps,
-                pre_approved=pre_approved,
-                duration_seconds=raw.duration_seconds,
-                peak_memory_bytes=raw.peak_memory_bytes,
-            )
+        diff_report: DiffReport | None = None
+        should_diff = (
+            compute_diff
+            and raw.out_path is not None
+            and raw.out_sha256 is not None
+            and input_path.suffix.lower() == ".parquet"
+        )
+        if should_diff:
+            assert raw.out_path is not None
+            staged_out = Path(raw.out_path)
+            limit_mb = max(1, active_limits.memory_limit_bytes // (1024 * 1024))
+            diff_mem_mb = min(256, max(64, limit_mb // 4))
+            try:
+                diff_report = diff_parquet(
+                    input_path,
+                    staged_out,
+                    key_columns=key_columns,
+                    memory_limit=f"{diff_mem_mb}MB",
+                    dtype_expectations=dtype_expectations,
+                )
+            except Exception as exc:
+                self._safe_cleanup(job_dir)
+                diff_raw = RawOutcome(host_error=f"DIFF_ENGINE_FAILED: {exc}", duration_seconds=raw.duration_seconds)
+                diff_err_type, diff_err_msg = classify(diff_raw, active_limits)
+                assert diff_err_type is not None
+                return self._finalize_failure(
+                    proposal_id=proposal_id,
+                    status="FAILED",
+                    caller_type=caller_type,
+                    input_path=input_path,
+                    input_sha=input_sha,
+                    parent_snapshot_id=parent_snapshot_id,
+                    code=code,
+                    code_sha=code_sha,
+                    failure=ExecFailure.from_classification(diff_raw, diff_err_type, diff_err_msg),
+                    caps=caps,
+                    pre_approved=pre_approved,
+                    duration_seconds=raw.duration_seconds,
+                    peak_memory_bytes=raw.peak_memory_bytes,
+                )
 
         exec_success = ExecSuccess(
             output_path=raw.out_path,
             output_sha256=raw.out_sha256,
             output_size_bytes=raw.out_size_bytes,
+            scalar_result=raw.scalar_result,
             stdout=raw.stdout,
             stderr=raw.stderr,
+            stdout_truncated=raw.stdout_truncated,
+            stderr_truncated=raw.stderr_truncated,
             duration_seconds=raw.duration_seconds,
             peak_memory_bytes=raw.peak_memory_bytes,
             artifacts=list(raw.artifacts),
@@ -512,7 +526,7 @@ class SandboxEngine:
             staged_path=raw.out_path,
             staged_sha256=raw.out_sha256,
             staged_size_bytes=raw.out_size_bytes,
-            diff_report_json=diff_report.model_dump_json(),
+            diff_report_json=diff_report.model_dump_json() if diff_report is not None else None,
             failure=None,
             caps=caps,
             pre_approved=pre_approved,

@@ -10,6 +10,7 @@ from typing import Any
 import pyarrow.parquet as pq
 from pydantic import BaseModel, ConfigDict, Field
 
+from core.data_loader import detect_format, load_dataframe
 from core.fs_utils import PARQUET_MAGIC, open_regular_file_nofollow
 
 DEFAULT_STRING_SENTINELS: frozenset[str] = frozenset(
@@ -142,6 +143,131 @@ def _stringify_value(value: Any, *, max_chars: int = 80) -> str:
     if len(text) <= max_chars:
         return text
     return text[: max_chars - 3] + "..."
+
+
+def profile_dataset(
+    path: Path | str,
+    *,
+    top_k: int = 5,
+    top_shapes: int = 5,
+    sample_rows: int = 3,
+    delimiter: str = "|",
+    batch_size: int = 10_000,
+    max_unique_tracked: int = 50_000,
+    string_sentinels: frozenset[str] = DEFAULT_STRING_SENTINELS,
+    numeric_sentinels: frozenset[int] = DEFAULT_NUMERIC_SENTINELS,
+) -> DatasetProfile:
+    """Profile Parquet, CSV, TSV, JSON, or JSONL files strictly on the host."""
+    file_path = Path(path)
+    fmt = detect_format(file_path)
+    if fmt == "parquet":
+        return profile_parquet(
+            file_path,
+            top_k=top_k,
+            top_shapes=top_shapes,
+            sample_rows=sample_rows,
+            delimiter=delimiter,
+            batch_size=batch_size,
+            max_unique_tracked=max_unique_tracked,
+            string_sentinels=string_sentinels,
+            numeric_sentinels=numeric_sentinels,
+        )
+    df = load_dataframe(file_path, keep_default_na=False)
+    return _profile_dataframe(
+        df,
+        file_path,
+        top_k=top_k,
+        top_shapes=top_shapes,
+        sample_rows=sample_rows,
+        delimiter=delimiter,
+        max_unique_tracked=max_unique_tracked,
+        string_sentinels=string_sentinels,
+        numeric_sentinels=numeric_sentinels,
+    )
+
+
+def _profile_dataframe(
+    df: Any,
+    file_path: Path,
+    *,
+    top_k: int,
+    top_shapes: int,
+    sample_rows: int,
+    delimiter: str,
+    max_unique_tracked: int,
+    string_sentinels: frozenset[str],
+    numeric_sentinels: frozenset[int],
+) -> DatasetProfile:
+    import pandas as pd
+
+    col_names = [str(c) for c in df.columns]
+    col_types = [str(df[c].dtype) for c in df.columns]
+    total_rows = int(len(df))
+    column_profiles: list[ColumnProfile] = []
+
+    for i, col in enumerate(df.columns):
+        series = df[col]
+        n_null = int(series.isna().sum())
+        non_null = total_rows - n_null
+        val_counter: Counter[str] = Counter()
+        sent_counter: Counter[str] = Counter()
+        shp_counter: Counter[str] = Counter()
+        shp_example: dict[str, str] = {}
+
+        for v in series.tolist():
+            try:
+                if v is None or pd.isna(v):
+                    continue
+            except (TypeError, ValueError):
+                pass
+            key = _stringify_value(v)
+            if key in val_counter or len(val_counter) < max_unique_tracked:
+                val_counter[key] += 1
+            if _is_sentinel_value(v, string_sentinels, numeric_sentinels):
+                sent_counter[key] += 1
+            shape = mask_value_shape(v if isinstance(v, str) else key)
+            if shape in shp_counter or len(shp_counter) < max_unique_tracked:
+                shp_counter[shape] += 1
+                shp_example.setdefault(shape, shape)
+
+        column_profiles.append(
+            ColumnProfile(
+                name=col_names[i],
+                arrow_type=col_types[i],
+                row_count=total_rows,
+                null_count=n_null,
+                non_null_count=non_null,
+                distinct_estimate=len(val_counter),
+                top_k_values=[ValueCount(value=v, count=c) for v, c in val_counter.most_common(top_k)],
+                sentinel_candidates=[ValueCount(value=v, count=c) for v, c in sent_counter.most_common()],
+                shape_clusters=[
+                    ShapeCluster(shape=s, count=c, masked_example=shp_example[s])
+                    for s, c in shp_counter.most_common(top_shapes)
+                ],
+            )
+        )
+
+    samples: list[str] = []
+    if sample_rows > 0 and total_rows > 0:
+        for _, row in df.head(sample_rows).iterrows():
+            cells: list[str] = []
+            for v in row.tolist():
+                try:
+                    is_na = v is None or pd.isna(v)
+                except (TypeError, ValueError):
+                    is_na = False
+                cells.append(_format_cell(None if is_na else v, delimiter=delimiter))
+            samples.append(delimiter.join(cells))
+
+    header = delimiter.join(_format_cell(name, delimiter=delimiter) for name in col_names)
+    return DatasetProfile(
+        path=str(file_path),
+        row_count=total_rows,
+        column_count=len(col_names),
+        columns=column_profiles,
+        sample_header_delimited=header,
+        sample_rows_delimited=samples,
+    )
 
 
 def profile_parquet(

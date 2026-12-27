@@ -14,6 +14,7 @@ class AgentState(TypedDict, total=False):
     caller_type: CallerType
     query: str
     dataset_path: str
+    dataset_fingerprint: str | None
     dataset_profile: dict[str, Any]
     intent: dict[str, Any]
     clarification_required: dict[str, Any] | None
@@ -27,6 +28,16 @@ class AgentState(TypedDict, total=False):
     staged_path: str | None
     staged_sha256: str | None
     diff_report: dict[str, Any] | None
+    scalar_result: Any
+    stdout: str
+    stderr: str
+    stdout_truncated: bool
+    stderr_truncated: bool
+    artifacts: list[str]
+    tables: list[dict[str, Any]]
+    compute_diff: bool
+    require_parquet_output: bool
+    skip_interpret: bool
     retry_count: int
     infra_retry_count: int
     max_retries: int
@@ -55,6 +66,9 @@ def make_initial_state(
     max_retries: int = MAX_RETRIES_SEMANTIC,
     key_columns: list[str] | None = None,
     dtype_expectations: dict[str, str] | None = None,
+    compute_diff: bool = True,
+    require_parquet_output: bool = True,
+    skip_interpret: bool = False,
 ) -> AgentState:
     """Create a clean, fully JSON-serializable initial AgentState."""
     return AgentState(
@@ -62,6 +76,7 @@ def make_initial_state(
         caller_type=caller_type,
         query=query,
         dataset_path=dataset_path,
+        dataset_fingerprint=None,
         dataset_profile={},
         intent={},
         clarification_required=None,
@@ -75,6 +90,16 @@ def make_initial_state(
         staged_path=None,
         staged_sha256=None,
         diff_report=None,
+        scalar_result=None,
+        stdout="",
+        stderr="",
+        stdout_truncated=False,
+        stderr_truncated=False,
+        artifacts=[],
+        tables=[],
+        compute_diff=compute_diff,
+        require_parquet_output=require_parquet_output,
+        skip_interpret=skip_interpret,
         retry_count=0,
         infra_retry_count=0,
         max_retries=max_retries,
