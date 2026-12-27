@@ -48,7 +48,7 @@ RETRY_CLASS: dict[ErrorTaxonomy, RetryClass] = {
     ErrorTaxonomy.CANCELLED: RetryClass.TERMINAL,
     ErrorTaxonomy.TIMEOUT: RetryClass.SEMANTIC,
     ErrorTaxonomy.OOM: RetryClass.SEMANTIC,
-    ErrorTaxonomy.DISALLOWED_OPERATION: RetryClass.SEMANTIC,
+    ErrorTaxonomy.DISALLOWED_OPERATION: RetryClass.TERMINAL,
     ErrorTaxonomy.SYNTAX_ERROR: RetryClass.SEMANTIC,
     ErrorTaxonomy.RUNTIME_EXCEPTION: RetryClass.SEMANTIC,
     ErrorTaxonomy.OUTPUT_MISSING: RetryClass.SEMANTIC,
@@ -88,6 +88,9 @@ class ExecutionLimits(BaseModel):
     max_decompression_ratio: float = Field(default=25.0, gt=0)
     max_parquet_rows: int = Field(default=10_000_000, gt=0)
     max_parquet_columns: int = Field(default=1_000, gt=0)
+    max_stdio_bytes: int = Field(default=256 * 1024, gt=0)
+    max_artifacts: int = Field(default=20, gt=0)
+    max_artifact_bytes: int = Field(default=10 * 1024 * 1024, gt=0)
 
 
 class RawOutcome(BaseModel):
@@ -103,6 +106,8 @@ class RawOutcome(BaseModel):
     term_signal: int | None = None
     stdout: str = ""
     stderr: str = ""
+    stdout_truncated: bool = False
+    stderr_truncated: bool = False
     disallowed_operation: bool = False
     disallowed_reason: str = ""
     syntax_error: bool = False
@@ -115,6 +120,9 @@ class RawOutcome(BaseModel):
     peak_memory_bytes: int | None = Field(default=None, ge=0)
     out_path: str | None = None
     out_sha256: str | None = None
+    require_parquet_output: bool = True
+    result_json_path: str | None = None
+    scalar_result: object = None
     artifacts: list[str] = Field(default_factory=list)
 
 
@@ -198,7 +206,11 @@ def classify(
             "Output path is a symlink or special file",
         )
 
-    # 11. not out_exists or out_size_bytes == 0
+    # 11. When Parquet output is optional (Q&A / scalar / chart runs), allow exit 0 without out.parquet.
+    if not raw.require_parquet_output and (not raw.out_exists or raw.out_size_bytes == 0):
+        return (None, "")
+
+    # 11b. not out_exists or out_size_bytes == 0
     if not raw.out_exists or raw.out_size_bytes == 0:
         return (
             ErrorTaxonomy.OUTPUT_MISSING,
@@ -237,11 +249,14 @@ class ExecSuccess(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     ok: Literal[True] = True
-    output_path: str
-    output_sha256: str
-    output_size_bytes: int = Field(ge=0)
+    output_path: str | None = None
+    output_sha256: str | None = None
+    output_size_bytes: int = Field(default=0, ge=0)
+    scalar_result: object = None
     stdout: str = ""
     stderr: str = ""
+    stdout_truncated: bool = False
+    stderr_truncated: bool = False
     duration_seconds: float = Field(default=0.0, ge=0.0)
     peak_memory_bytes: int | None = Field(default=None, ge=0)
     artifacts: list[str] = Field(default_factory=list)
@@ -259,6 +274,8 @@ class ExecFailure(BaseModel):
     signature: str
     stdout: str = ""
     stderr: str = ""
+    stdout_truncated: bool = False
+    stderr_truncated: bool = False
     exit_code: int | None = None
     term_signal: int | None = None
     duration_seconds: float = Field(default=0.0, ge=0.0)
@@ -287,6 +304,8 @@ class ExecFailure(BaseModel):
             signature=error_signature(error_type, message),
             stdout=raw.stdout,
             stderr=raw.stderr,
+            stdout_truncated=raw.stdout_truncated,
+            stderr_truncated=raw.stderr_truncated,
             exit_code=raw.exit_code,
             term_signal=raw.term_signal,
             duration_seconds=raw.duration_seconds,

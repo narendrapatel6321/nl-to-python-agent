@@ -68,7 +68,13 @@ class TestLocalProcBackend:
         code = f"import os\nos.symlink({str(target)!r}, OUTPUT_PATH)\n"
         backend = LocalProcBackend()
         try:
-            raw = backend.execute(code, input_pq, job_dir, ExecutionLimits(timeout_seconds=10.0))
+            raw = backend.execute(
+                code,
+                input_pq,
+                job_dir,
+                ExecutionLimits(timeout_seconds=10.0),
+                restrict_runtime=False,
+            )
             assert raw.out_is_symlink_or_special is True
             err_type, _ = classify(raw)
             assert err_type == ErrorTaxonomy.OUTPUT_INVALID_PARQUET
@@ -81,7 +87,7 @@ class TestLocalProcBackend:
     def test_timeout_triggers_cleanup_and_kills_process_tree(self, tmp_path: Path) -> None:
         input_pq = _write_sample_parquet(tmp_path / "input.parquet")
         job_dir = tmp_path / "job_timeout"
-        code = "import time\ntime.sleep(30)\n"
+        code = "while True:\n    pass\n"
         backend = LocalProcBackend()
         try:
             raw = backend.execute(
@@ -110,7 +116,13 @@ class TestLocalProcBackend:
         )
         backend = LocalProcBackend()
         try:
-            raw = backend.execute(code, input_pq, job_dir, ExecutionLimits(timeout_seconds=10.0))
+            raw = backend.execute(
+                code,
+                input_pq,
+                job_dir,
+                ExecutionLimits(timeout_seconds=10.0),
+                restrict_runtime=False,
+            )
             assert classify(raw) == (None, "")
             assert sha256_file(input_pq) == before_hash
         finally:
@@ -120,7 +132,13 @@ class TestLocalProcBackend:
         job_dir2 = tmp_path / "job_mutate_host"
         mutate_code = f"open({str(input_pq)!r}, 'ab').write(b'TAMPER')\n"
         try:
-            raw2 = backend.execute(mutate_code, input_pq, job_dir2, ExecutionLimits(timeout_seconds=10.0))
+            raw2 = backend.execute(
+                mutate_code,
+                input_pq,
+                job_dir2,
+                ExecutionLimits(timeout_seconds=10.0),
+                restrict_runtime=False,
+            )
             assert raw2.host_error == "INPUT_MUTATED"
             assert classify(raw2)[0] == ErrorTaxonomy.INFRA_SANDBOX_ERROR
         finally:
@@ -137,7 +155,13 @@ class TestLocalProcBackend:
         )
         backend = LocalProcBackend()
         try:
-            raw = backend.execute(code, input_pq, job_dir, ExecutionLimits(timeout_seconds=10.0))
+            raw = backend.execute(
+                code,
+                input_pq,
+                job_dir,
+                ExecutionLimits(timeout_seconds=10.0),
+                restrict_runtime=False,
+            )
             assert classify(raw) == (None, "")
         finally:
             backend.cleanup(job_dir)
@@ -412,3 +436,69 @@ class TestProfilerAndDiffEngine:
             pytest.skip("Docker daemon unavailable")
         caps = docker.probe()
         assert caps.backend_name == "docker"
+
+    def test_runner_blocks_imports_and_builtins_even_without_ast_guard(self, tmp_path: Path) -> None:
+        input_pq = _write_sample_parquet(tmp_path / "in.parquet")
+        backend = LocalProcBackend()
+        job_dir = tmp_path / "job_restrict"
+        try:
+            raw = backend.execute(
+                "import os\nresult_df = df\n",
+                input_pq,
+                job_dir,
+                ExecutionLimits(timeout_seconds=10.0),
+                restrict_runtime=True,
+            )
+            err_type, _ = classify(raw)
+            assert err_type == ErrorTaxonomy.DISALLOWED_OPERATION
+        finally:
+            backend.cleanup(job_dir)
+
+    def test_stdout_and_stderr_are_truncated_safely(self, tmp_path: Path) -> None:
+        input_pq = _write_sample_parquet(tmp_path / "in.parquet")
+        backend = LocalProcBackend()
+        job_dir = tmp_path / "job_stdio"
+        limits = ExecutionLimits(timeout_seconds=10.0, max_stdio_bytes=512)
+        code = "print('A' * 5000)\nresult_df = df.copy()\n"
+        try:
+            raw = backend.execute(code, input_pq, job_dir, limits)
+            assert classify(raw) == (None, "")
+            assert raw.stdout_truncated is True
+            assert len(raw.stdout.encode("utf-8")) <= 512
+        finally:
+            backend.cleanup(job_dir)
+
+    def test_savefig_confined_to_output_dir(self, tmp_path: Path) -> None:
+        input_pq = _write_sample_parquet(tmp_path / "in.parquet")
+        backend = LocalProcBackend()
+        job_ok = tmp_path / "job_chart_ok"
+        job_esc = tmp_path / "job_chart_esc"
+        escape_path = tmp_path / "escaped.png"
+        ok_code = (
+            "import matplotlib.pyplot as plt\n"
+            "fig, ax = plt.subplots()\n"
+            "ax.plot([1, 2], [3, 4])\n"
+            "plt.savefig('plot.png')\n"
+            "fig.savefig('fig_plot.svg')\n"
+            "result_df = df.copy()\n"
+        )
+        esc_code = (
+            "import matplotlib.pyplot as plt\n"
+            "fig, ax = plt.subplots()\n"
+            "ax.plot([1, 2], [3, 4])\n"
+            f"plt.savefig({str(escape_path)!r})\n"
+            "result_df = df.copy()\n"
+        )
+        try:
+            raw_ok = backend.execute(ok_code, input_pq, job_ok, ExecutionLimits(timeout_seconds=30.0))
+            assert classify(raw_ok) == (None, "")
+            names = {Path(p).name for p in raw_ok.artifacts}
+            assert "plot.png" in names
+            assert "fig_plot.svg" in names
+
+            raw_esc = backend.execute(esc_code, input_pq, job_esc, ExecutionLimits(timeout_seconds=30.0))
+            assert classify(raw_esc)[0] == ErrorTaxonomy.DISALLOWED_OPERATION
+            assert not escape_path.exists()
+        finally:
+            backend.cleanup(job_ok)
+            backend.cleanup(job_esc)

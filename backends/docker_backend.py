@@ -13,7 +13,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from backends.local_proc import inspect_output_parquet
+from backends.local_proc import _collect_artifacts, _read_stream_bounded, inspect_output_parquet
 from backends.runner import RUNNER_TEMPLATE
 from core.contracts import ExecutionLimits, RawOutcome, SandboxCapabilities
 from core.fs_utils import make_writable_tree, sha256_file
@@ -286,6 +286,9 @@ class DockerBackend:
         *,
         cancel_event: threading.Event | None = None,
         job_id: str | None = None,
+        restrict_runtime: bool = True,
+        require_parquet_output: bool = True,
+        extra_inputs: dict[str, Path] | None = None,
     ) -> RawOutcome:
         """Run generated code via `docker create -> start -> wait -> inspect -> rm`."""
         start_time = time.monotonic()
@@ -302,16 +305,30 @@ class DockerBackend:
         in_dir.mkdir(parents=True, exist_ok=True)
         out_dir.mkdir(parents=True, exist_ok=True)
 
-        copied_input = in_dir / "in.parquet"
+        in_suffix = input_parquet_path.suffix.lower() or ".parquet"
+        in_name = f"in{in_suffix}"
+        copied_input = in_dir / in_name
         runner_path = in_dir / "_runner.py"
         code_path = in_dir / "_user_code.py"
         out_path = out_dir / "out.parquet"
+        result_json_path = out_dir / "result.json"
 
+        copied_extras: dict[str, str] = {}
         try:
             src_hash_before = sha256_file(input_parquet_path)
             shutil.copyfile(input_parquet_path, copied_input)
             if sha256_file(copied_input) != src_hash_before:
                 raise RuntimeError("Copied input SHA-256 mismatch")
+            if extra_inputs:
+                for idx, (label, extra_src) in enumerate(extra_inputs.items()):
+                    ext = Path(extra_src).suffix.lower() or ".csv"
+                    dst_name = f"extra_{idx}{ext}"
+                    dst_extra = in_dir / dst_name
+                    ehash = sha256_file(Path(extra_src))
+                    shutil.copyfile(Path(extra_src), dst_extra)
+                    if sha256_file(dst_extra) != ehash:
+                        raise RuntimeError(f"Copied extra input SHA-256 mismatch: {label}")
+                    copied_extras[label] = f"/input/{dst_name}"
             runner_path.write_text(RUNNER_TEMPLATE, encoding="utf-8")
             code_path.write_text(code, encoding="utf-8")
         except Exception as exc:
@@ -327,12 +344,25 @@ class DockerBackend:
         if pre_cancelled or (cancel_event is not None and cancel_event.is_set()):
             return RawOutcome(cancelled=True, duration_seconds=time.monotonic() - start_time)
 
+        runner_cmd = [
+            "python3",
+            "/input/_runner.py",
+            f"/input/{in_name}",
+            "/output/out.parquet",
+            "/input/_user_code.py",
+            "--max-artifacts",
+            str(limits.max_artifacts),
+        ]
+        if not restrict_runtime:
+            runner_cmd.append("--unrestricted")
+        if copied_extras:
+            runner_cmd.extend(["--extra-inputs", json.dumps(copied_extras)])
         create_cmd = self.build_create_cmd(
             job_id=active_job_id,
             in_dir=in_dir,
             out_dir=out_dir,
             limits=limits,
-            command=["python3", "/input/_runner.py", "/input/in.parquet", "/output/out.parquet", "/input/_user_code.py"],
+            command=runner_cmd,
         )
 
         container_id = ""
@@ -343,6 +373,8 @@ class DockerBackend:
         exit_code: int | None = None
         stdout = ""
         stderr = ""
+        stdout_truncated = False
+        stderr_truncated = False
 
         try:
             create_res = subprocess.run(
@@ -403,9 +435,33 @@ class DockerBackend:
             if wait_out and wait_out.strip().isdigit():
                 exit_code = int(wait_out.strip())
 
-            logs_res = self._run_docker(["logs", container_id], timeout=15.0)
-            stdout = logs_res.stdout
-            stderr = logs_res.stderr
+            logs_proc = subprocess.Popen(
+                [self._docker_bin, "logs", container_id],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=False,
+            )
+            out_box: list[tuple[str, bool]] = [("", False)]
+            err_box: list[tuple[str, bool]] = [("", False)]
+            t_out = threading.Thread(
+                target=lambda: out_box.__setitem__(0, _read_stream_bounded(logs_proc.stdout, limits.max_stdio_bytes)),
+                daemon=True,
+            )
+            t_err = threading.Thread(
+                target=lambda: err_box.__setitem__(0, _read_stream_bounded(logs_proc.stderr, limits.max_stdio_bytes)),
+                daemon=True,
+            )
+            t_out.start()
+            t_err.start()
+            try:
+                logs_proc.wait(timeout=15.0)
+            except subprocess.TimeoutExpired:
+                logs_proc.kill()
+                logs_proc.wait(timeout=5.0)
+            t_out.join(timeout=2.0)
+            t_err.join(timeout=2.0)
+            stdout, stdout_truncated = out_box[0]
+            stderr, stderr_truncated = err_box[0]
 
             inspect_res = self._run_docker(["inspect", container_id], timeout=15.0)
             if inspect_res.returncode == 0:
@@ -459,11 +515,24 @@ class DockerBackend:
             )
 
         inspection = inspect_output_parquet(out_path, limits)
-        artifacts = [
-            str(p)
-            for p in sorted(out_dir.iterdir())
-            if p != out_path and not p.is_symlink() and p.is_file()
-        ]
+        scalar_result: Any = None
+        verified_result_json: str | None = None
+        if result_json_path.exists() and not result_json_path.is_symlink():
+            try:
+                import stat as _stat
+                from core.fs_utils import open_regular_file_nofollow
+
+                st_res = os.lstat(result_json_path)
+                if _stat.S_ISREG(st_res.st_mode) and st_res.st_size <= limits.max_stdio_bytes:
+                    fd_res = open_regular_file_nofollow(result_json_path)
+                    with os.fdopen(fd_res, "r", encoding="utf-8") as fh:
+                        loaded_res = json.load(fh)
+                    if isinstance(loaded_res, dict) and "value" in loaded_res:
+                        scalar_result = loaded_res["value"]
+                        verified_result_json = str(result_json_path)
+            except (OSError, ValueError, json.JSONDecodeError):
+                pass
+        artifacts = _collect_artifacts(out_dir, {out_path.name, "result.json"}, limits)
         return RawOutcome(
             host_error=None,
             cancelled=cancelled,
@@ -472,6 +541,8 @@ class DockerBackend:
             exit_code=exit_code,
             stdout=stdout,
             stderr=stderr,
+            stdout_truncated=stdout_truncated,
+            stderr_truncated=stderr_truncated,
             out_is_symlink_or_special=inspection.out_is_symlink_or_special,
             out_exists=inspection.out_exists,
             out_size_bytes=inspection.out_size_bytes,
@@ -480,6 +551,9 @@ class DockerBackend:
             duration_seconds=duration,
             out_path=str(out_path) if inspection.out_exists and not inspection.out_is_symlink_or_special else None,
             out_sha256=inspection.out_sha256,
+            require_parquet_output=require_parquet_output,
+            result_json_path=verified_result_json,
+            scalar_result=scalar_result,
             artifacts=artifacts,
         )
 

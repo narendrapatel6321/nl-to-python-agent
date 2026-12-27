@@ -130,9 +130,26 @@ class TestBlockedCallsAndAttributes:
             "df.to_csv('/tmp/out.csv')",
             "np.load('evil.npy', allow_pickle=True)",
             "plt.savefig('/tmp/plot.png')",
+            "plt.savefig('../escape.png')",
+            "plt.savefig('evil.exe')",
+            "fn = plt.savefig",
+            "x = '{0.__class__.__mro__}'.format(df)",
+            "x = ('{' + '0.__class__}').format(df)",
+            "x = '{a}'.format_map({'a': 1})",
+            "pd.read_table('/etc/passwd')",
+            "pd.read_clipboard()",
+            "df.to_clipboard()",
+            "df.to_latex('/tmp/out.tex')",
+            "df.to_markdown('/tmp/out.md')",
+            "plt.imread('/etc/passwd')",
+            "np.DataSource('/tmp')",
+            "np.ctypeslib.load_library('libc', '.')",
+            "dir(df)",
+            "memoryview(b'abc')",
             "x = ().__class__.__base__.__subclasses__()",
             "g = (x for x in [1])\nf = g.gi_frame.f_globals",
             "import pandas as pd\npd.__builtins__",
+            "try:\n    1/0\nexcept Exception as e:\n    t = e.__traceback__.tb_frame",
         ],
     )
     def test_dangerous_calls_names_and_attrs_blocked(self, code: str) -> None:
@@ -144,6 +161,19 @@ class TestBlockedCallsAndAttributes:
 
     def test_local_assignment_with_blocked_name_allowed(self) -> None:
         res = check_code("open = False\ninput = 1\nresult_df = df.copy()\n")
+        assert res.allowed is True
+        assert res.violations == []
+
+    def test_safe_relative_savefig_and_simple_format_allowed(self) -> None:
+        code = (
+            "import matplotlib.pyplot as plt\n"
+            "fig, ax = plt.subplots()\n"
+            "ax.plot([1, 2], [3, 4])\n"
+            "label = 'total={:.2f}'.format(12.345)\n"
+            "plt.savefig('chart.png')\n"
+            "fig.savefig('plots/summary.svg')\n"
+        )
+        res = check_code(code)
         assert res.allowed is True
         assert res.violations == []
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import errno
 import hashlib
+import json
 import os
 import shutil
 import signal
@@ -33,7 +34,87 @@ from core.fs_utils import (
 
 _HASH_CHUNK_BYTES = 1024 * 1024
 _WATCHDOG_POLL_SECONDS = 0.025
+_MIN_RLIMIT_FSIZE_BYTES = 50 * 1024 * 1024
+_STDIO_CHUNK_BYTES = 8192
 _WINDOWS = os.name == "nt"
+
+
+def _read_stream_bounded(stream: Any, max_bytes: int) -> tuple[str, bool]:
+    """Read a text/binary stream up to max_bytes while draining the remainder safely."""
+    if stream is None:
+        return "", False
+    kept = bytearray()
+    truncated = False
+    try:
+        while True:
+            chunk = stream.read(_STDIO_CHUNK_BYTES)
+            if not chunk:
+                break
+            raw = chunk.encode("utf-8", errors="replace") if isinstance(chunk, str) else chunk
+            remaining = max_bytes - len(kept)
+            if remaining > 0:
+                kept.extend(raw[:remaining])
+            if len(raw) > remaining:
+                truncated = True
+    except (OSError, ValueError):
+        pass
+    finally:
+        try:
+            stream.close()
+        except OSError:
+            pass
+    return kept.decode("utf-8", errors="replace"), truncated
+
+
+def _collect_artifacts(out_dir: Path, skip_names: set[str], limits: ExecutionLimits) -> list[str]:
+    """Collect non-symlink output artifacts bounded by count and per-file size."""
+    found: list[str] = []
+    if not out_dir.exists():
+        return found
+    for root, dirs, files in os.walk(out_dir, followlinks=False):
+        dirs.sort()
+        for name in sorted(files):
+            p = Path(root) / name
+            if p.name in skip_names and p.parent == out_dir:
+                continue
+            if p.is_symlink():
+                continue
+            try:
+                st = os.lstat(p)
+            except OSError:
+                continue
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            if st.st_size > limits.max_artifact_bytes:
+                continue
+            found.append(str(p))
+            if len(found) >= limits.max_artifacts:
+                return found
+    return found
+
+
+def _make_posix_preexec(limits: ExecutionLimits) -> Any:
+    if _WINDOWS:
+        return None
+    import resource
+
+    fsize_limit = max(_MIN_RLIMIT_FSIZE_BYTES, limits.max_output_bytes)
+
+    def _apply() -> None:
+        try:
+            os.setsid()
+        except OSError:
+            pass
+        try:
+            resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+        except (OSError, ValueError):
+            pass
+        try:
+            resource.setrlimit(resource.RLIMIT_FSIZE, (fsize_limit, fsize_limit))
+        except (OSError, ValueError):
+            pass
+
+    return _apply
 
 
 @dataclass
@@ -479,6 +560,9 @@ class LocalProcBackend:
         *,
         cancel_event: threading.Event | None = None,
         job_id: str | None = None,
+        restrict_runtime: bool = True,
+        require_parquet_output: bool = True,
+        extra_inputs: dict[str, Path] | None = None,
     ) -> RawOutcome:
         """Execute code in an isolated subprocess with per-job copy and RSS watchdog."""
         start_time = time.monotonic()
@@ -490,13 +574,24 @@ class LocalProcBackend:
         out_dir.mkdir(parents=True, exist_ok=True)
         mpl_dir.mkdir(parents=True, exist_ok=True)
 
-        copied_input = job_dir / "in.parquet"
+        in_suffix = input_parquet_path.suffix.lower() or ".parquet"
+        copied_input = job_dir / f"in{in_suffix}"
         out_path = out_dir / "out.parquet"
+        result_json_path = out_dir / "result.json"
         runner_path = job_dir / "_runner.py"
         code_path = job_dir / "_user_code.py"
 
+        copied_extras: dict[str, str] = {}
         try:
             src_hash_before = _copy_readonly(input_parquet_path, copied_input)
+            if extra_inputs:
+                extras_dir = job_dir / "extras"
+                extras_dir.mkdir(parents=True, exist_ok=True)
+                for idx, (label, extra_src) in enumerate(extra_inputs.items()):
+                    ext = Path(extra_src).suffix.lower() or ".csv"
+                    dst_extra = extras_dir / f"extra_{idx}{ext}"
+                    _copy_readonly(Path(extra_src), dst_extra)
+                    copied_extras[label] = str(dst_extra)
         except Exception as exc:
             return RawOutcome(
                 host_error=f"INPUT_COPY_FAILED: {exc}",
@@ -515,20 +610,31 @@ class LocalProcBackend:
         popen_kwargs: dict[str, Any] = {
             "stdout": subprocess.PIPE,
             "stderr": subprocess.PIPE,
-            "text": True,
+            "text": False,
             "cwd": str(out_dir),
             "env": _minimal_env(tmp_dir),
         }
         if _WINDOWS:
             popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
         else:
-            popen_kwargs["start_new_session"] = True
+            popen_kwargs["preexec_fn"] = _make_posix_preexec(limits)
+
+        cmd = [
+            self._python,
+            str(runner_path),
+            str(copied_input),
+            str(out_path),
+            str(code_path),
+            "--max-artifacts",
+            str(limits.max_artifacts),
+        ]
+        if not restrict_runtime:
+            cmd.append("--unrestricted")
+        if copied_extras:
+            cmd.extend(["--extra-inputs", json.dumps(copied_extras)])
 
         try:
-            proc = subprocess.Popen(
-                [self._python, str(runner_path), str(copied_input), str(out_path), str(code_path)],
-                **popen_kwargs,
-            )
+            proc = subprocess.Popen(cmd, **popen_kwargs)
         except OSError as exc:
             return RawOutcome(
                 host_error=f"SUBPROCESS_SPAWN_FAILED: {exc}",
@@ -573,23 +679,42 @@ class LocalProcBackend:
         monitor = threading.Thread(target=_watchdog_loop, daemon=True)
         monitor.start()
 
-        stdout = ""
-        stderr = ""
+        stdout_box: list[tuple[str, bool]] = [("", False)]
+        stderr_box: list[tuple[str, bool]] = [("", False)]
+
+        def _drain_stdout() -> None:
+            stdout_box[0] = _read_stream_bounded(proc.stdout, limits.max_stdio_bytes)
+
+        def _drain_stderr() -> None:
+            stderr_box[0] = _read_stream_bounded(proc.stderr, limits.max_stdio_bytes)
+
+        stdout_thread = threading.Thread(target=_drain_stdout, daemon=True)
+        stderr_thread = threading.Thread(target=_drain_stderr, daemon=True)
+        stdout_thread.start()
+        stderr_thread.start()
+
         try:
             remaining = max(0.1, limits.timeout_seconds + 2.0 - (time.monotonic() - start_time))
-            stdout, stderr = proc.communicate(timeout=remaining)
+            proc.wait(timeout=remaining)
         except subprocess.TimeoutExpired:
             timed_out = True
             kill_process_tree(proc)
-            stdout, stderr = proc.communicate(timeout=5)
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
         finally:
             stop_monitor.set()
             monitor.join(timeout=2.0)
             kill_process_tree(proc)
+            stdout_thread.join(timeout=2.0)
+            stderr_thread.join(timeout=2.0)
             with self._lock:
                 self._active_procs.pop(active_job_id, None)
                 self._cancelled_jobs.discard(active_job_id)
 
+        stdout, stdout_truncated = stdout_box[0]
+        stderr, stderr_truncated = stderr_box[0]
         duration = time.monotonic() - start_time
         exit_code, term_signal = _interpret_returncode(proc.returncode)
 
@@ -602,6 +727,8 @@ class LocalProcBackend:
                 host_error=f"INPUT_INTEGRITY_CHECK_FAILED: {exc}",
                 stdout=stdout,
                 stderr=stderr,
+                stdout_truncated=stdout_truncated,
+                stderr_truncated=stderr_truncated,
                 exit_code=exit_code,
                 term_signal=term_signal,
                 duration_seconds=duration,
@@ -613,6 +740,8 @@ class LocalProcBackend:
                 host_error="INPUT_MUTATED",
                 stdout=stdout,
                 stderr=stderr,
+                stdout_truncated=stdout_truncated,
+                stderr_truncated=stderr_truncated,
                 exit_code=exit_code,
                 term_signal=term_signal,
                 duration_seconds=duration,
@@ -620,11 +749,21 @@ class LocalProcBackend:
             )
 
         inspection = inspect_output_parquet(out_path, limits)
-        artifacts = [
-            str(p)
-            for p in sorted(out_dir.iterdir())
-            if p != out_path and not p.is_symlink() and p.is_file()
-        ]
+        scalar_result: Any = None
+        verified_result_json: str | None = None
+        if result_json_path.exists() and not result_json_path.is_symlink():
+            try:
+                st_res = os.lstat(result_json_path)
+                if stat.S_ISREG(st_res.st_mode) and st_res.st_size <= limits.max_stdio_bytes:
+                    fd_res = open_regular_file_nofollow(result_json_path)
+                    with os.fdopen(fd_res, "r", encoding="utf-8") as fh:
+                        loaded_res = json.load(fh)
+                    if isinstance(loaded_res, dict) and "value" in loaded_res:
+                        scalar_result = loaded_res["value"]
+                        verified_result_json = str(result_json_path)
+            except (OSError, ValueError, json.JSONDecodeError):
+                pass
+        artifacts = _collect_artifacts(out_dir, {out_path.name, "result.json"}, limits)
 
         return RawOutcome(
             host_error=None,
@@ -635,6 +774,8 @@ class LocalProcBackend:
             term_signal=term_signal,
             stdout=stdout,
             stderr=stderr,
+            stdout_truncated=stdout_truncated,
+            stderr_truncated=stderr_truncated,
             out_is_symlink_or_special=inspection.out_is_symlink_or_special,
             out_exists=inspection.out_exists,
             out_size_bytes=inspection.out_size_bytes,
@@ -644,6 +785,9 @@ class LocalProcBackend:
             peak_memory_bytes=peak_rss or None,
             out_path=str(out_path) if inspection.out_exists and not inspection.out_is_symlink_or_special else None,
             out_sha256=inspection.out_sha256,
+            require_parquet_output=require_parquet_output,
+            result_json_path=verified_result_json,
+            scalar_result=scalar_result,
             artifacts=artifacts,
         )
 

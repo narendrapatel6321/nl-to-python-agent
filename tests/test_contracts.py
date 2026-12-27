@@ -62,11 +62,11 @@ class TestRetryClassMapping:
     def test_expected_retry_classes(self) -> None:
         assert RETRY_CLASS[ErrorTaxonomy.POLICY_DENIED] == RetryClass.TERMINAL
         assert RETRY_CLASS[ErrorTaxonomy.CANCELLED] == RetryClass.TERMINAL
+        assert RETRY_CLASS[ErrorTaxonomy.DISALLOWED_OPERATION] == RetryClass.TERMINAL
         assert RETRY_CLASS[ErrorTaxonomy.INFRA_SANDBOX_ERROR] == RetryClass.INFRA
         for tax in (
             ErrorTaxonomy.TIMEOUT,
             ErrorTaxonomy.OOM,
-            ErrorTaxonomy.DISALLOWED_OPERATION,
             ErrorTaxonomy.SYNTAX_ERROR,
             ErrorTaxonomy.RUNTIME_EXCEPTION,
             ErrorTaxonomy.OUTPUT_MISSING,
@@ -539,3 +539,91 @@ class TestConfigAndLLMClient:
         client = LLMClient(settings, transport=transport, sleep_fn=lambda _: None)
         assert client.complete([{"role": "user", "content": "hi"}]) == "recovered"
         assert called_models == ["primary", "primary", "backup"]
+
+    def test_blank_temperature_and_max_tokens_omitted_for_reasoning_models(self) -> None:
+        captured: list[dict[str, Any]] = []
+
+        def transport(url: str, headers: Any, payload: dict[str, Any], timeout: float) -> Any:
+            captured.append(payload)
+            return (200, {}, {"choices": [{"message": {"content": "ok"}}]})
+
+        settings = Settings(
+            _env_file=None,
+            llm_temperature="",  # type: ignore[arg-type]
+            llm_max_tokens="",  # type: ignore[arg-type]
+            llm_rpm=6000.0,
+            llm_rpd_cap=10,
+        )
+        assert settings.llm_temperature is None
+        assert settings.llm_max_tokens is None
+        client = LLMClient(settings, transport=transport, sleep_fn=lambda _: None)
+        assert client.complete([{"role": "user", "content": "hi"}]) == "ok"
+        assert "temperature" not in captured[0]
+        assert "max_tokens" not in captured[0]
+
+    def test_multi_api_key_failover_on_429(self) -> None:
+        seen_auth: list[str] = []
+
+        def transport(url: str, headers: Any, payload: dict[str, Any], timeout: float) -> Any:
+            seen_auth.append(headers.get("Authorization", ""))
+            if headers.get("Authorization") == "Bearer key-one":
+                return (429, {}, {"error": "quota exhausted"})
+            return (200, {}, {"choices": [{"message": {"content": "from-key-two"}}]})
+
+        settings = Settings(
+            _env_file=None,
+            llm_api_keys=SecretStr("key-one, key-two"),
+            llm_rpm=6000.0,
+            llm_rpd_cap=5,
+            llm_max_retries=0,
+            llm_base_backoff_seconds=0.0,
+        )
+        assert settings.resolved_api_keys() == ["key-one", "key-two"]
+        assert len(settings.key_fingerprints()) == 2
+        client = LLMClient(settings, transport=transport, sleep_fn=lambda _: None)
+        assert client.complete([{"role": "user", "content": "hi"}]) == "from-key-two"
+        assert seen_auth == ["Bearer key-one", "Bearer key-two"]
+        # Subsequent request must stick to healthy key-two without re-hitting exhausted key-one
+        assert client.complete([{"role": "user", "content": "hi2"}]) == "from-key-two"
+        assert seen_auth == ["Bearer key-one", "Bearer key-two", "Bearer key-two"]
+
+    def test_daily_quota_429_rotates_immediately_without_retries_or_sleep(self) -> None:
+        seen_auth: list[str] = []
+        sleeps: list[float] = []
+
+        def transport(url: str, headers: Any, payload: dict[str, Any], timeout: float) -> Any:
+            seen_auth.append(headers.get("Authorization", ""))
+            if headers.get("Authorization") == "Bearer key-dead":
+                return (429, {}, {"error": "Quota exceeded: GenerateRequestsPerDayPerProject"})
+            return (200, {}, {"choices": [{"message": {"content": "recovered"}}]})
+
+        settings = Settings(
+            _env_file=None,
+            llm_api_key=SecretStr("key-dead"),
+            llm_api_key_2=SecretStr("key-alive"),
+            llm_rpm=6000.0,
+            llm_rpd_cap=5,
+            llm_max_retries=4,
+            llm_base_backoff_seconds=5.0,
+        )
+        client = LLMClient(settings, transport=transport, sleep_fn=sleeps.append)
+        assert client.complete([{"role": "user", "content": "hi"}]) == "recovered"
+        assert seen_auth == ["Bearer key-dead", "Bearer key-alive"]
+        assert sleeps == []
+        assert client.exhausted_key_count == 1
+
+    def test_all_keys_exhausted_raises_daily_rate_limit_exceeded(self) -> None:
+        def transport(url: str, headers: Any, payload: dict[str, Any], timeout: float) -> Any:
+            return (429, {}, {"error": "requests per day exceeded"})
+
+        settings = Settings(
+            _env_file=None,
+            llm_api_keys=SecretStr("k1, k2,"),
+            llm_rpm=6000.0,
+            llm_rpd_cap=5,
+            llm_max_retries=3,
+        )
+        client = LLMClient(settings, transport=transport, sleep_fn=lambda _: None)
+        with pytest.raises(DailyRateLimitExceeded):
+            client.complete([{"role": "user", "content": "hi"}])
+        assert client.exhausted_key_count == 2

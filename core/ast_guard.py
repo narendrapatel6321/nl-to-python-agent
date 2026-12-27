@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import ast
+import posixpath
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
+
+ALLOWED_CHART_EXTENSIONS: frozenset[str] = frozenset({".png", ".jpg", ".jpeg", ".svg"})
 
 ALLOWED_TOP_LEVEL_IMPORTS: frozenset[str] = frozenset(
     {
@@ -34,6 +37,12 @@ BLOCKED_CALL_NAMES: frozenset[str] = frozenset(
         "setattr",
         "delattr",
         "type",
+        "dir",
+        "super",
+        "object",
+        "memoryview",
+        "bytearray",
+        "format",
         "__builtins__",
     }
 )
@@ -56,6 +65,14 @@ BLOCKED_ATTR_NAMES: frozenset[str] = frozenset(
         "__reduce_ex__",
         "__loader__",
         "__spec__",
+        "__init__",
+        "__new__",
+        "__traceback__",
+        "__self__",
+        "__func__",
+        "__wrapped__",
+        "__kwdefaults__",
+        "__defaults__",
         "gi_frame",
         "cr_frame",
         "ag_frame",
@@ -63,6 +80,10 @@ BLOCKED_ATTR_NAMES: frozenset[str] = frozenset(
         "f_builtins",
         "f_locals",
         "f_back",
+        "tb_frame",
+        "tb_next",
+        "Formatter",
+        "format_map",
         "eval",
         "exec",
         "query",
@@ -72,6 +93,8 @@ BLOCKED_ATTR_NAMES: frozenset[str] = frozenset(
         "read_pickle",
         "to_pickle",
         "read_csv",
+        "read_table",
+        "read_clipboard",
         "read_parquet",
         "read_json",
         "read_excel",
@@ -88,6 +111,9 @@ BLOCKED_ATTR_NAMES: frozenset[str] = frozenset(
         "read_sas",
         "read_spss",
         "to_csv",
+        "to_clipboard",
+        "to_latex",
+        "to_markdown",
         "to_parquet",
         "to_json",
         "to_excel",
@@ -98,9 +124,12 @@ BLOCKED_ATTR_NAMES: frozenset[str] = frozenset(
         "to_xml",
         "to_orc",
         "to_stata",
-        "savefig",
+        "imread",
+        "imsave",
         "loadmat",
         "savemat",
+        "mmread",
+        "mmwrite",
         "savetxt",
         "loadtxt",
         "genfromtxt",
@@ -111,6 +140,8 @@ BLOCKED_ATTR_NAMES: frozenset[str] = frozenset(
         "memmap",
         "fromfile",
         "tofile",
+        "DataSource",
+        "ctypeslib",
     }
 )
 
@@ -154,6 +185,7 @@ class _ASTGuardVisitor(ast.NodeVisitor):
         self._allowed_imports = allowed_imports
         self.violations: list[GuardViolation] = []
         self.imports_seen: list[str] = []
+        self._allowed_savefig_nodes: set[int] = set()
 
     def _add(
         self,
@@ -216,6 +248,56 @@ class _ASTGuardVisitor(ast.NodeVisitor):
                 )
         self.generic_visit(node)
 
+    def _validate_savefig_call(self, node: ast.Call) -> None:
+        target_node: ast.AST | None = node.args[0] if node.args else None
+        for kw in node.keywords:
+            if kw.arg == "fname":
+                target_node = kw.value
+                break
+        if isinstance(target_node, ast.Constant) and isinstance(target_node.value, str):
+            raw_path = target_node.value.strip()
+            normalized = raw_path.replace("\\", "/")
+            if (
+                not raw_path
+                or normalized.startswith("/")
+                or (len(normalized) >= 2 and normalized[1] == ":" and normalized[0].isalpha())
+                or ".." in normalized.split("/")
+            ):
+                self._add(
+                    "call",
+                    "savefig",
+                    f"Disallowed savefig path '{raw_path}' (must be a safe relative path inside OUTPUT_DIR)",
+                    node,
+                )
+                return
+            _, ext = posixpath.splitext(normalized.lower())
+            if ext not in ALLOWED_CHART_EXTENSIONS:
+                self._add(
+                    "call",
+                    "savefig",
+                    f"Disallowed savefig extension '{ext or '(none)'}' (allowed: {', '.join(sorted(ALLOWED_CHART_EXTENSIONS))})",
+                    node,
+                )
+
+    def _validate_format_call(self, node: ast.Call) -> None:
+        assert isinstance(node.func, ast.Attribute)
+        target = node.func.value
+        if isinstance(target, ast.Constant) and isinstance(target.value, str):
+            if "__" in target.value or "._" in target.value:
+                self._add(
+                    "call",
+                    "format",
+                    "Disallowed attribute traversal inside str.format()",
+                    node,
+                )
+        else:
+            self._add(
+                "call",
+                "format",
+                "Disallowed dynamic str.format() call (use literal format string or f-string)",
+                node,
+            )
+
     def visit_Call(self, node: ast.Call) -> None:
         if isinstance(node.func, ast.Name) and node.func.id in BLOCKED_CALL_NAMES:
             self._add(
@@ -224,13 +306,20 @@ class _ASTGuardVisitor(ast.NodeVisitor):
                 f"Disallowed call to '{node.func.id}()'",
                 node,
             )
-        elif isinstance(node.func, ast.Attribute) and node.func.attr in BLOCKED_ATTR_NAMES:
-            self._add(
-                "call",
-                node.func.attr,
-                f"Disallowed call to attribute '.{node.func.attr}()'",
-                node,
-            )
+        elif isinstance(node.func, ast.Attribute):
+            attr = node.func.attr
+            if attr in BLOCKED_ATTR_NAMES:
+                self._add(
+                    "call",
+                    attr,
+                    f"Disallowed call to attribute '.{attr}()'",
+                    node,
+                )
+            elif attr == "format":
+                self._validate_format_call(node)
+            elif attr == "savefig":
+                self._allowed_savefig_nodes.add(id(node.func))
+                self._validate_savefig_call(node)
         self.generic_visit(node)
 
     def visit_Name(self, node: ast.Name) -> None:
@@ -253,6 +342,16 @@ class _ASTGuardVisitor(ast.NodeVisitor):
         self.generic_visit(node)
 
     def visit_Attribute(self, node: ast.Attribute) -> None:
+        if node.attr == "savefig":
+            if id(node) not in self._allowed_savefig_nodes:
+                self._add(
+                    "attribute",
+                    node.attr,
+                    "Disallowed reference to '.savefig' (only direct safe calls are permitted)",
+                    node,
+                )
+            self.generic_visit(node)
+            return
         if node.attr in BLOCKED_ATTR_NAMES:
             already_recorded = any(
                 v.kind == "call"

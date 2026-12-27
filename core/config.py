@@ -11,10 +11,14 @@ import urllib.error
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
 from functools import lru_cache
+from pathlib import Path
 from typing import Any
 
-from pydantic import Field, SecretStr
+from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+ROOT = Path(__file__).resolve().parents[1]
+_UNSET: Any = object()
 
 TransportFn = Callable[
     [str, Mapping[str, str], dict[str, Any], float],
@@ -26,15 +30,19 @@ class Settings(BaseSettings):
     """Control-plane settings loaded from environment / .env."""
 
     model_config = SettingsConfigDict(
-        env_file=".env",
+        env_file=(ROOT / ".env", Path(".env")),
         env_file_encoding="utf-8",
         extra="ignore",
     )
 
     llm_base_url: str = "https://api.openai.com/v1"
     llm_api_key: SecretStr = SecretStr("")
+    llm_api_key_2: SecretStr = SecretStr("")
+    llm_api_keys: SecretStr = SecretStr("")
     llm_model: str = "gpt-4o-mini"
     fallback_model: str | None = None
+    llm_temperature: float | None = None
+    llm_max_tokens: int | None = None
     llm_rpm: float = Field(default=60.0, gt=0)
     llm_rpd_cap: int = Field(default=1000, gt=0)
     llm_max_retries: int = Field(default=4, ge=0)
@@ -44,6 +52,35 @@ class Settings(BaseSettings):
     trust_generated_code: bool = False
     mcp_allowed_data_root: str | None = None
     mcp_workspace_dir: str | None = None
+
+    @field_validator("llm_temperature", "llm_max_tokens", "fallback_model", mode="before")
+    @classmethod
+    def _blank_to_none(cls, value: Any) -> Any:
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
+    def resolved_api_keys(self) -> list[str]:
+        """Return deduplicated API keys from LLM_API_KEYS, LLM_API_KEY, and LLM_API_KEY_2."""
+        raw_pool = self.llm_api_keys.get_secret_value()
+        keys: list[str] = []
+        seen: set[str] = set()
+        candidates = [
+            *(part.strip() for part in raw_pool.split(",")),
+            self.llm_api_key.get_secret_value().strip(),
+            self.llm_api_key_2.get_secret_value().strip(),
+        ]
+        for cleaned in candidates:
+            if cleaned and cleaned not in seen:
+                keys.append(cleaned)
+                seen.add(cleaned)
+        return keys
+
+    def key_fingerprints(self) -> list[str]:
+        """Return short non-secret SHA-256 prefixes to verify distinct configured keys."""
+        import hashlib
+
+        return [hashlib.sha256(k.encode("utf-8")).hexdigest()[:6] for k in self.resolved_api_keys()]
 
 
 @lru_cache(maxsize=1)
@@ -215,6 +252,15 @@ def _is_retryable_status(status_code: int) -> bool:
     return status_code == 429 or 500 <= status_code <= 599
 
 
+def _is_daily_quota_429(body: Mapping[str, Any], retry_after: float | None) -> bool:
+    """Detect daily-quota 429 responses that should rotate keys immediately."""
+    if retry_after is not None and retry_after > 60.0:
+        return True
+    blob = json.dumps(body).lower()
+    markers = ("perday", "per day", "per_day", "rpd", "requests per day")
+    return any(marker in blob for marker in markers)
+
+
 class LLMClient:
     """OpenAI-compatible chat-completions client with pacing, backoff, and daily RPD cap."""
 
@@ -232,12 +278,25 @@ class LLMClient:
         self._transport = transport or _default_transport
         self._sleep = sleep_fn
         self._rng = rng_fn
-        self._bucket = TokenBucket(
-            self._settings.llm_rpm,
-            clock_fn=clock_fn,
-            sleep_fn=sleep_fn,
-        )
-        self._rpd = DailyRPDCounter(self._settings.llm_rpd_cap, date_fn=date_fn)
+        self._api_keys = self._settings.resolved_api_keys()
+        slot_count = max(1, len(self._api_keys))
+        self._buckets = [
+            TokenBucket(
+                self._settings.llm_rpm,
+                clock_fn=clock_fn,
+                sleep_fn=sleep_fn,
+            )
+            for _ in range(slot_count)
+        ]
+        self._bucket = self._buckets[0]
+        self._key_index = 0
+        self._exhausted_keys: set[int] = set()
+        self._key_lock = threading.Lock()
+        self._rpd_counters = [
+            DailyRPDCounter(self._settings.llm_rpd_cap, date_fn=date_fn)
+            for _ in range(slot_count)
+        ]
+        self._rpd = self._rpd_counters[0]
 
     @property
     def settings(self) -> Settings:
@@ -245,21 +304,59 @@ class LLMClient:
 
     @property
     def rpd_used(self) -> int:
-        return self._rpd.used
+        return sum(counter.used for counter in self._rpd_counters)
 
     @property
     def rpd_remaining(self) -> int:
-        return self._rpd.remaining
+        return sum(counter.remaining for counter in self._rpd_counters)
+
+    @property
+    def exhausted_key_count(self) -> int:
+        with self._key_lock:
+            return len(self._exhausted_keys)
 
     def _endpoint_url(self) -> str:
         return f"{self._settings.llm_base_url.rstrip('/')}/chat/completions"
 
-    def _headers(self) -> dict[str, str]:
+    def _headers(self, api_key: str | None = None) -> dict[str, str]:
         headers = {"Content-Type": "application/json"}
-        api_key = self._settings.llm_api_key.get_secret_value()
-        if api_key:
-            headers["Authorization"] = f"Bearer {api_key}"
+        resolved = api_key if api_key is not None else (
+            self._api_keys[self._key_index] if self._api_keys else ""
+        )
+        if resolved:
+            headers["Authorization"] = f"Bearer {resolved}"
         return headers
+
+    def _current_key_slot(self) -> tuple[int, str, DailyRPDCounter, TokenBucket]:
+        with self._key_lock:
+            slot_count = len(self._rpd_counters)
+            # Clear exhausted flags if a slot rolled into a new UTC day with remaining budget.
+            for idx in list(self._exhausted_keys):
+                if self._rpd_counters[idx].remaining > 0 and self._rpd_counters[idx].used == 0:
+                    self._exhausted_keys.discard(idx)
+            for offset in range(slot_count):
+                idx = (self._key_index + offset) % slot_count
+                if idx not in self._exhausted_keys:
+                    self._key_index = idx
+                    self._rpd = self._rpd_counters[idx]
+                    self._bucket = self._buckets[idx]
+                    key = self._api_keys[idx] if self._api_keys else ""
+                    return idx, key, self._rpd_counters[idx], self._buckets[idx]
+            raise DailyRateLimitExceeded("All configured LLM API keys are exhausted for this run")
+
+    def _mark_key_exhausted(self, failed_idx: int) -> bool:
+        """Mark a key dead for the rest of the run; return True if another healthy key exists."""
+        with self._key_lock:
+            self._exhausted_keys.add(failed_idx)
+            slot_count = len(self._rpd_counters)
+            for offset in range(1, slot_count):
+                cand = (failed_idx + offset) % slot_count
+                if cand not in self._exhausted_keys:
+                    self._key_index = cand
+                    self._rpd = self._rpd_counters[cand]
+                    self._bucket = self._buckets[cand]
+                    return True
+            return False
 
     def _backoff_delay(self, attempt: int, retry_after: float | None) -> float:
         exp_delay = min(
@@ -278,78 +375,121 @@ class LLMClient:
         model: str,
         messages: Sequence[Mapping[str, Any]],
         *,
-        temperature: float,
+        temperature: float | None,
         max_tokens: int | None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "model": model,
             "messages": list(messages),
-            "temperature": temperature,
         }
+        if temperature is not None:
+            payload["temperature"] = temperature
         if max_tokens is not None:
             payload["max_tokens"] = max_tokens
 
         url = self._endpoint_url()
-        headers = self._headers()
         last_error: LLMClientError | None = None
+        keys_tried = 0
+        max_key_attempts = max(1, len(self._api_keys))
 
-        for attempt in range(self._settings.llm_max_retries + 1):
-            self._rpd.consume()
-            self._bucket.acquire()
-            try:
-                status, resp_headers, body = self._transport(
-                    url,
-                    headers,
-                    payload,
-                    self._settings.llm_timeout_seconds,
+        while keys_tried < max_key_attempts:
+            key_idx, api_key, rpd_counter, bucket = self._current_key_slot()
+            headers = self._headers(api_key)
+            rotate_key = False
+            keys_tried += 1
+
+            for attempt in range(self._settings.llm_max_retries + 1):
+                try:
+                    rpd_counter.consume()
+                except DailyRateLimitExceeded as exc:
+                    last_error = exc
+                    if self._mark_key_exhausted(key_idx):
+                        rotate_key = True
+                        break
+                    raise DailyRateLimitExceeded(
+                        "All configured LLM API keys reached their daily request cap"
+                    ) from exc
+                bucket.acquire()
+                try:
+                    status, resp_headers, body = self._transport(
+                        url,
+                        headers,
+                        payload,
+                        self._settings.llm_timeout_seconds,
+                    )
+                except (LLMClientError, TimeoutError, urllib.error.URLError, OSError) as exc:
+                    last_error = exc if isinstance(exc, LLMClientError) else LLMClientError(f"LLM transport error: {exc}")
+                    if attempt >= self._settings.llm_max_retries:
+                        raise last_error
+                    delay = self._backoff_delay(attempt, None)
+                    if delay > 0:
+                        self._sleep(delay)
+                    continue
+
+                if 200 <= status < 300:
+                    return body
+
+                retry_after = _parse_retry_after(resp_headers)
+                error_msg = f"LLM HTTP {status} for model={model}"
+                last_error = LLMHTTPError(
+                    status,
+                    error_msg,
+                    body=json.dumps(body),
+                    retry_after=retry_after,
                 )
-            except (LLMClientError, TimeoutError, urllib.error.URLError, OSError) as exc:
-                last_error = exc if isinstance(exc, LLMClientError) else LLMClientError(f"LLM transport error: {exc}")
-                if attempt >= self._settings.llm_max_retries:
+
+                if not _is_retryable_status(status):
                     raise last_error
-                delay = self._backoff_delay(attempt, None)
+
+                # Daily quota 429: mark this key dead and rotate immediately without sleeping.
+                if status == 429 and _is_daily_quota_429(body, retry_after):
+                    if self._mark_key_exhausted(key_idx):
+                        rotate_key = True
+                        break
+                    raise DailyRateLimitExceeded(
+                        "All configured LLM API keys hit daily quota (HTTP 429)"
+                    ) from last_error
+
+                if attempt >= self._settings.llm_max_retries:
+                    if status == 429 and self._mark_key_exhausted(key_idx):
+                        rotate_key = True
+                        break
+                    raise last_error
+
+                delay = self._backoff_delay(attempt, retry_after)
                 if delay > 0:
                     self._sleep(delay)
-                continue
 
-            if 200 <= status < 300:
-                return body
-
-            retry_after = _parse_retry_after(resp_headers)
-            error_msg = f"LLM HTTP {status} for model={model}"
-            last_error = LLMHTTPError(
-                status,
-                error_msg,
-                body=json.dumps(body),
-                retry_after=retry_after,
-            )
-
-            if not _is_retryable_status(status) or attempt >= self._settings.llm_max_retries:
-                raise last_error
-
-            delay = self._backoff_delay(attempt, retry_after)
-            if delay > 0:
-                self._sleep(delay)
+            if not rotate_key:
+                break
 
         assert last_error is not None
         raise last_error
+
+    def _resolve_temperature(self, temperature: Any) -> float | None:
+        return self._settings.llm_temperature if temperature is _UNSET else temperature
+
+    def _resolve_max_tokens(self, max_tokens: Any) -> int | None:
+        return self._settings.llm_max_tokens if max_tokens is _UNSET else max_tokens
 
     def chat_completion(
         self,
         messages: Sequence[Mapping[str, Any]],
         *,
         model: str | None = None,
-        temperature: float = 0.0,
-        max_tokens: int | None = None,
+        temperature: Any = _UNSET,
+        max_tokens: Any = _UNSET,
     ) -> dict[str, Any]:
-        """Execute a chat completion with retries and optional fallback model."""
+        """Execute a chat completion with retries, optional key rotation, and fallback model."""
         primary_model = model or self._settings.llm_model
+        eff_temp = self._resolve_temperature(temperature)
+        eff_max_tokens = self._resolve_max_tokens(max_tokens)
         try:
             return self._call_model_with_retries(
                 primary_model,
                 messages,
-                temperature=temperature,
-                max_tokens=max_tokens,
+                temperature=eff_temp,
+                max_tokens=eff_max_tokens,
             )
         except LLMHTTPError as exc:
             fallback = self._settings.fallback_model
@@ -357,8 +497,8 @@ class LLMClient:
                 return self._call_model_with_retries(
                     fallback,
                     messages,
-                    temperature=temperature,
-                    max_tokens=max_tokens,
+                    temperature=eff_temp,
+                    max_tokens=eff_max_tokens,
                 )
             raise
         except LLMClientError as exc:
@@ -367,8 +507,8 @@ class LLMClient:
                 return self._call_model_with_retries(
                     fallback,
                     messages,
-                    temperature=temperature,
-                    max_tokens=max_tokens,
+                    temperature=eff_temp,
+                    max_tokens=eff_max_tokens,
                 )
             raise
 
@@ -377,8 +517,8 @@ class LLMClient:
         messages: Sequence[Mapping[str, Any]],
         *,
         model: str | None = None,
-        temperature: float = 0.0,
-        max_tokens: int | None = None,
+        temperature: Any = _UNSET,
+        max_tokens: Any = _UNSET,
     ) -> str:
         """Return assistant text content from a chat completion."""
         response = self.chat_completion(
