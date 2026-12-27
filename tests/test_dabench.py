@@ -20,15 +20,25 @@ from src.nodes import PipelineDeps
 
 
 def test_parse_tagged_answers_and_tolerance_scoring() -> None:
-    parsed = parse_tagged_answers("Computed result: @mean_val[42.501], @label[yes]")
-    assert parsed == {"mean_val": "42.501", "label": "yes"}
+    parsed = parse_tagged_answers("Computed result: @mean_val[42.501], @label[yes], @outliers[[1, 2, 3]], @p-value[0.05]")
+    assert parsed == {"mean_val": "42.501", "label": "yes", "outliers": "[1, 2, 3]", "p-value": "0.05"}
 
     passed, cat, _ = score_dabench_case(
-        {"mean_val": "42.5", "label": "YES"},
-        {"status": "succeeded", "scalar_result": {"mean_val": 42.504}, "stdout": "@label[yes]"},
+        {"mean_val": "42.5", "label": "YES", "pct": "25%", "arr": "[1, 2]"},
+        {
+            "status": "succeeded",
+            "scalar_result": {"mean_val": 42.504, "pct": 0.25, "arr": [1.0, 2.0]},
+            "stdout": "@label[yes]",
+        },
     )
     assert passed is True
     assert cat == ""
+
+    # 25% must NOT match 25, and missing expected labels must fail
+    bad_pct, pct_cat, _ = score_dabench_case({"pct": "25%"}, {"status": "succeeded", "scalar_result": {"pct": 25}, "stdout": ""})
+    assert bad_pct is False and pct_cat == "wrong_answer"
+    missing_lbl, lbl_cat, _ = score_dabench_case({}, {"status": "succeeded", "scalar_result": None, "stdout": ""})
+    assert missing_lbl is False and lbl_cat == "label_missing"
 
     failed, fcat, _ = score_dabench_case(
         {"mean_val": "42.5"},
@@ -98,7 +108,7 @@ def test_run_dabench_resume_skips_completed_and_omits_api_error_export(tmp_path:
         delay_seconds=0.0,
         deps=PipelineDeps(engine=engine, generate_fn=gen_first),
     )
-    assert summary1["total_questions"] == 2
+    assert summary1["total_questions"] == 1
     assert summary1["correct"] == 1
     assert summary1["api_error_count"] == 1
     # Only the non-api_error record (id=0) was written to JSONL

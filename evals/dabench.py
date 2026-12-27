@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import json
 import math
 import random
@@ -22,14 +23,43 @@ from evals.scorer import wilson_interval
 from src.graph import ask, build_graph
 from src.nodes import PipelineDeps
 
-_TAG_VALUE_RE = re.compile(r"@([A-Za-z0-9_]+)\[([^\]]*)\]")
+_TAG_KEY_RE = re.compile(r"@([A-Za-z0-9_.\-]+)\[")
+
+
+def _strip_outer_quotes(text: str) -> str:
+    s = text.strip()
+    if len(s) >= 2 and s[0] == s[-1] and s[0] in {'"', "'"}:
+        return s[1:-1].strip()
+    return s
 
 
 def parse_tagged_answers(text: str) -> dict[str, str]:
-    """Extract `@key[value]` pairs from stdout or formatted string output."""
+    """Extract `@key[value]` pairs supporting nested brackets and `-`/`.` in key names."""
     if not text:
         return {}
-    return {match.group(1).strip(): match.group(2).strip().strip('"').strip("'") for match in _TAG_VALUE_RE.finditer(text)}
+    out: dict[str, str] = {}
+    pos = 0
+    while True:
+        match = _TAG_KEY_RE.search(text, pos)
+        if not match:
+            break
+        key = match.group(1).strip()
+        start = match.end()
+        depth = 1
+        idx = start
+        while idx < len(text) and depth > 0:
+            ch = text[idx]
+            if ch == "[":
+                depth += 1
+            elif ch == "]":
+                depth -= 1
+            idx += 1
+        if depth == 0:
+            out[key] = _strip_outer_quotes(text[start : idx - 1])
+            pos = idx
+        else:
+            break
+    return out
 
 
 def _normalize_label_answers(label_record: Mapping[str, Any]) -> dict[str, str]:
@@ -39,29 +69,84 @@ def _normalize_label_answers(label_record: Mapping[str, Any]) -> dict[str, str]:
         out: dict[str, str] = {}
         for pair in common:
             if isinstance(pair, (list, tuple)) and len(pair) == 2:
-                out[str(pair[0]).strip()] = str(pair[1]).strip()
+                out[str(pair[0]).strip().lstrip("@")] = str(pair[1]).strip()
         if out:
             return out
-    raw_label = label_record.get("label") or label_record.get("ground_truth") or ""
-    if isinstance(raw_label, dict):
-        return {str(k).strip(): str(v).strip() for k, v in raw_label.items()}
+    elif isinstance(common, Mapping):
+        return {str(k).strip().lstrip("@"): str(v).strip() for k, v in common.items()}
+
+    raw_label = (
+        label_record.get("label")
+        or label_record.get("ground_truth")
+        or label_record.get("final_answer")
+        or label_record.get("answer")
+        or ""
+    )
+    if isinstance(raw_label, Mapping):
+        return {str(k).strip().lstrip("@"): str(v).strip() for k, v in raw_label.items()}
     return parse_tagged_answers(str(raw_label))
 
 
-def _values_match(expected: str, actual: Any, *, rel_tol: float = 1e-2, abs_tol: float = 1e-2) -> bool:
+def _parse_number(raw: Any) -> tuple[float | None, bool]:
+    """Parse number and track whether a single trailing '%' was present."""
+    if isinstance(raw, bool):
+        return None, False
+    if isinstance(raw, (int, float)):
+        fval = float(raw)
+        return (fval, False) if math.isfinite(fval) else (None, False)
+    text = _strip_outer_quotes(str(raw)).replace(",", "").strip()
+    if not text:
+        return None, False
+    if text.endswith("%%"):
+        return None, False
+    is_pct = text.endswith("%")
+    num_str = text[:-1].strip() if is_pct else text
+    try:
+        fval = float(num_str)
+    except ValueError:
+        return None, False
+    return (fval, is_pct) if math.isfinite(fval) else (None, False)
+
+
+def _try_parse_sequence(raw: Any) -> list[Any] | None:
+    if isinstance(raw, (list, tuple)):
+        return list(raw)
+    text = _strip_outer_quotes(str(raw))
+    if not (text.startswith("[") and text.endswith("]")):
+        return None
+    try:
+        parsed = ast.literal_eval(text)
+    except (ValueError, SyntaxError):
+        return None
+    return list(parsed) if isinstance(parsed, (list, tuple)) else None
+
+
+def _values_match(expected: str, actual: Any, *, rel_tol: float = 1e-2, abs_tol: float = 1e-4) -> bool:
+    exp_str = _strip_outer_quotes(str(expected))
     if actual is None:
-        return False
-    exp_str = str(expected).strip().strip('"').strip("'")
-    act_str = str(actual).strip().strip('"').strip("'")
+        return exp_str.lower() in {"none", "null", "nan"}
+    if isinstance(actual, bool):
+        return exp_str.lower() == str(actual).lower()
+    act_str = _strip_outer_quotes(str(actual))
     if exp_str.lower() == act_str.lower():
         return True
-    try:
-        exp_num = float(exp_str.replace(",", "").rstrip("%"))
-        act_num = float(act_str.replace(",", "").rstrip("%"))
-        if math.isfinite(exp_num) and math.isfinite(act_num):
-            return math.isclose(exp_num, act_num, rel_tol=rel_tol, abs_tol=abs_tol)
-    except ValueError:
-        pass
+
+    exp_seq = _try_parse_sequence(exp_str)
+    act_seq = _try_parse_sequence(actual)
+    if exp_seq is not None and act_seq is not None:
+        if len(exp_seq) != len(act_seq):
+            return False
+        return all(_values_match(str(e), a, rel_tol=rel_tol, abs_tol=abs_tol) for e, a in zip(exp_seq, act_seq))
+
+    exp_num, exp_pct = _parse_number(exp_str)
+    act_num, act_pct = _parse_number(actual)
+    if exp_num is not None and act_num is not None:
+        # Normalize single percentage against decimal fraction (e.g. 25% == 0.25, NOT 25).
+        if exp_pct and not act_pct:
+            exp_num = exp_num / 100.0
+        elif act_pct and not exp_pct:
+            act_num = act_num / 100.0
+        return math.isclose(exp_num, act_num, rel_tol=rel_tol, abs_tol=abs_tol)
     return False
 
 
@@ -80,7 +165,8 @@ def extract_predicted_answers(
 
     tagged = parse_tagged_answers(stdout)
     for k, v in tagged.items():
-        preds.setdefault(k, v)
+        if k not in preds or preds[k] is None:
+            preds[k] = v
     return preds
 
 
@@ -98,13 +184,14 @@ def score_dabench_case(
             return False, err_type.lower(), {}
         return False, status.lower() or "execution_error", {}
 
+    if not expected:
+        return False, "label_missing", {}
+
     preds = extract_predicted_answers(
         list(expected.keys()),
         result.get("scalar_result"),
         str(result.get("stdout") or ""),
     )
-    if not expected:
-        return True, "", preds
     if not preds:
         return False, "missing_answer", preds
 
@@ -125,29 +212,56 @@ def load_dabench_dataset(
 ) -> list[dict[str, Any]]:
     """Load official InfiAgent-DABench JSONL questions paired with normalized ground-truth labels."""
     labels_by_id: dict[str, dict[str, str]] = {}
-    for line in labels_path.read_text(encoding="utf-8").splitlines():
+    for lineno, line in enumerate(labels_path.read_text(encoding="utf-8").splitlines(), start=1):
         if not line.strip():
             continue
         rec = json.loads(line)
-        qid = str(rec.get("id") if rec.get("id") is not None else rec.get("query_id"))
-        labels_by_id[qid] = _normalize_label_answers(rec)
+        raw_id = rec.get("id") if rec.get("id") is not None else rec.get("query_id")
+        if raw_id is None:
+            raise ValueError(f"Label line {lineno} missing id/query_id")
+        labels_by_id[str(raw_id)] = _normalize_label_answers(rec)
 
     items: list[dict[str, Any]] = []
-    for line in questions_path.read_text(encoding="utf-8").splitlines():
+    for lineno, line in enumerate(questions_path.read_text(encoding="utf-8").splitlines(), start=1):
         if not line.strip():
             continue
         rec = json.loads(line)
-        qid = str(rec.get("id") if rec.get("id") is not None else rec.get("query_id"))
-        csv_name = str(rec.get("file_name") or rec.get("csv_name") or rec.get("table_name") or "")
+        raw_id = rec.get("id") if rec.get("id") is not None else rec.get("query_id")
+        if raw_id is None:
+            raise ValueError(f"Question line {lineno} missing id/query_id")
+        qid = str(raw_id)
+        csv_name = str(rec.get("file_name") or rec.get("csv_name") or rec.get("table_name") or "").strip()
+        if not csv_name:
+            raise ValueError(f"Question '{qid}' missing file_name/csv_name/table_name")
+        csv_path = (tables_dir / csv_name).resolve()
+        if not csv_path.is_file():
+            raise FileNotFoundError(f"Table file not found for question '{qid}': {csv_path}")
+        expected = labels_by_id.get(qid, {})
+        if not expected:
+            raise ValueError(f"Missing or empty ground-truth label for question '{qid}'")
+
+        raw_constraints = rec.get("constraints") or ""
+        if isinstance(raw_constraints, list):
+            constraints_str = "; ".join(str(x) for x in raw_constraints)
+        else:
+            constraints_str = str(raw_constraints)
+
+        raw_concepts = rec.get("concepts") or ""
+        if isinstance(raw_concepts, list):
+            concepts_str = ", ".join(str(x) for x in raw_concepts)
+        else:
+            concepts_str = str(raw_concepts)
+
         items.append(
             {
                 "id": qid,
                 "question": str(rec.get("question") or ""),
-                "constraints": str(rec.get("constraints") or ""),
+                "concepts": concepts_str,
+                "constraints": constraints_str,
                 "format": str(rec.get("format") or rec.get("format_spec") or ""),
                 "level": str(rec.get("level") or rec.get("difficulty") or ""),
-                "csv_path": str((tables_dir / csv_name).resolve()),
-                "expected": labels_by_id.get(qid, {}),
+                "csv_path": str(csv_path),
+                "expected": expected,
             }
         )
     return items
@@ -156,32 +270,41 @@ def load_dabench_dataset(
 def build_dabench_prompt(item: Mapping[str, Any]) -> str:
     """Format a DABench question requesting both `result` dict and `@key[value]` stdout."""
     parts = [str(item["question"]).strip()]
+    if item.get("concepts"):
+        parts.append(f"Concepts: {item['concepts']}")
     if item.get("constraints"):
         parts.append(f"Constraints: {item['constraints']}")
     fmt = str(item.get("format") or "").strip()
-    expected_keys = list((item.get("expected") or {}).keys())
     if fmt:
         parts.append(f"Required format: {fmt}")
-    if expected_keys:
-        keys_str = ", ".join(repr(k) for k in expected_keys)
-        parts.append(
-            f"Assign a Python dict named `result` containing keys [{keys_str}] "
-            "AND print each answer in `@key[value]` format."
-        )
+        fmt_keys = list(_TAG_KEY_RE.findall(fmt))
+        if fmt_keys:
+            keys_str = ", ".join(repr(k) for k in fmt_keys)
+            parts.append(
+                f"Assign a Python dict named `result` containing keys [{keys_str}] "
+                "AND print each answer in `@key[value]` format."
+            )
+        else:
+            parts.append("Assign your final answer to `result` and print it matching the required format.")
     else:
         parts.append("Assign your final answer to a Python variable named `result` and print it.")
     return "\n".join(parts)
 
 
 def latest_records_by_question(jsonl_path: Path) -> dict[str, dict[str, Any]]:
-    """Load JSONL keeping only the latest verdict per question_id."""
+    """Load JSONL keeping only the latest valid verdict per question_id."""
     latest: dict[str, dict[str, Any]] = {}
     if not jsonl_path.exists():
         return latest
     for line in jsonl_path.read_text(encoding="utf-8").splitlines():
         if not line.strip():
             continue
-        rec = json.loads(line)
+        try:
+            rec = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(rec, dict):
+            continue
         qid = str(rec.get("question_id") or rec.get("id") or "")
         if qid:
             latest[qid] = rec
@@ -197,20 +320,20 @@ def summarize_dabench_records(records: Sequence[Mapping[str, Any]]) -> dict[str,
             latest[qid] = rec
 
     verdicts = list(latest.values())
-    total = len(verdicts)
-    passed = sum(1 for v in verdicts if v.get("passed"))
-    exec_errors = sum(
-        1 for v in verdicts if v.get("failure_category") not in {"", "wrong_answer", "missing_answer", "api_error"}
-    )
-    api_errors = sum(1 for v in verdicts if v.get("failure_category") == "api_error")
-    retried = sum(1 for v in verdicts if int(v.get("retry_count", 0)) > 0)
-    recovered = sum(1 for v in verdicts if int(v.get("retry_count", 0)) > 0 and v.get("passed"))
+    api_errors = sum(1 for v in verdicts if (v.get("failure_category") or "") == "api_error")
+    scored = [v for v in verdicts if (v.get("failure_category") or "") != "api_error"]
+    total = len(scored)
+    passed = sum(1 for v in scored if v.get("passed"))
+    non_exec_cats = {"", "wrong_answer", "missing_answer", "api_error", "needs_clarification", "label_missing"}
+    exec_errors = sum(1 for v in scored if (v.get("failure_category") or "") not in non_exec_cats)
+    retried = sum(1 for v in scored if int(v.get("retry_count", 0)) > 0)
+    recovered = sum(1 for v in scored if int(v.get("retry_count", 0)) > 0 and v.get("passed"))
     categories = Counter(
-        str(v.get("failure_category")) for v in verdicts if not v.get("passed") and v.get("failure_category")
+        str(v.get("failure_category")) for v in scored if not v.get("passed") and (v.get("failure_category") or "")
     )
     ci_low, ci_high = wilson_interval(passed, total)
-    latencies = [float(v.get("latency_seconds", 0.0)) for v in verdicts]
-    tokens = sum(int(v.get("total_tokens", 0)) for v in verdicts)
+    latencies = [float(v.get("latency_seconds", 0.0)) for v in scored]
+    tokens = sum(int(v.get("total_tokens", 0)) for v in scored)
     return {
         "total_questions": total,
         "correct": passed,
@@ -252,8 +375,11 @@ def run_dabench(
         items = items[: max(0, limit)]
 
     output_jsonl.parent.mkdir(parents=True, exist_ok=True)
+    if not resume and output_jsonl.exists():
+        output_jsonl.write_text("", encoding="utf-8")
+
     existing = latest_records_by_question(output_jsonl) if resume else {}
-    done_ids = {qid for qid, rec in existing.items() if rec.get("failure_category") != "api_error"}
+    done_ids = {qid for qid, rec in existing.items() if (rec.get("failure_category") or "") != "api_error"}
     all_records: dict[str, dict[str, Any]] = {qid: rec for qid, rec in existing.items() if qid in done_ids}
 
     ws_ctx = tempfile.TemporaryDirectory(prefix="nl2py_dabench_") if deps is None else nullcontext(None)
@@ -296,7 +422,7 @@ def run_dabench(
             except DailyRateLimitExceeded as exc:
                 stopped_early_reason = str(exc)
                 break
-            except (LLMClientError, Exception) as exc:
+            except LLMClientError as exc:
                 result = {
                     "status": "api_error",
                     "last_error_message": str(exc),
@@ -366,7 +492,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         trust_generated_code=bool(args.trust_generated_code),
     )
     print(json.dumps(summary, indent=2))
-    return 0
+    return 2 if summary.get("stopped_early_reason") else 0
 
 
 if __name__ == "__main__":

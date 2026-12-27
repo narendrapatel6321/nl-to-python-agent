@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from backends.local_proc import LocalProcBackend
-from core.config import LLMClient, get_settings
+from core.config import DailyRateLimitExceeded, LLMClient, LLMClientError, get_settings
 from core.engine import SandboxEngine
 from evals.corrupt import DATASET_SPECS, generate_dataset
 from evals.scorer import AggregateMetrics, CaseScore, EvalCase, score_case, summarize_scores
@@ -111,18 +111,24 @@ def run_ablation(
     """Run matching evaluation cases with pacing delay and optional resume-safe JSONL output."""
     cases = load_questions(questions_path, split=split)
     completed_by_id: dict[str, CaseScore] = {}
-    if resume and jsonl_output is not None and jsonl_output.exists():
-        raw_lines = [
-            json.loads(line)
-            for line in jsonl_output.read_text(encoding="utf-8").splitlines()
-            if line.strip()
-        ]
-        for cid, rec in _latest_records_by_id(raw_lines).items():
-            if rec.get("status") != "api_error":
-                completed_by_id[cid] = CaseScore.model_validate(rec)
-
     if jsonl_output is not None:
         jsonl_output.parent.mkdir(parents=True, exist_ok=True)
+        if not resume and jsonl_output.exists():
+            jsonl_output.write_text("", encoding="utf-8")
+        elif resume and jsonl_output.exists():
+            raw_lines: list[dict[str, Any]] = []
+            for line in jsonl_output.read_text(encoding="utf-8").splitlines():
+                if not line.strip():
+                    continue
+                try:
+                    rec = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(rec, dict):
+                    raw_lines.append(rec)
+            for cid, rec in _latest_records_by_id(raw_lines).items():
+                if rec.get("status") != "api_error":
+                    completed_by_id[cid] = CaseScore.model_validate(rec)
 
     ws_ctx = tempfile.TemporaryDirectory(prefix="nl2py_ablation_") if deps is None else nullcontext(None)
     data_ctx = (
@@ -146,7 +152,7 @@ def run_ablation(
 
         resolved_data_dir = data_dir if data_dir is not None else (Path(data_tmp) if data_tmp else Path("."))
         dataset_cache: dict[tuple[str, int], Path] = {}
-        graph = build_graph(active_deps)
+        graph = build_graph(active_deps, checkpointer=False)
         scores_by_id: dict[str, CaseScore] = dict(completed_by_id)
         executed_count = 0
 
@@ -163,15 +169,26 @@ def run_ablation(
                 cache=dataset_cache,
             )
             t0 = time.monotonic()
-            result: dict[str, Any] = ask(
-                graph,
-                query=case.question,
-                dataset_path=str(case_data_path),
-                caller_type="llm",
-                pre_approved=False,
-                key_columns=case.key_columns or None,
-                dtype_expectations=case.expected_dtype_map or None,
-            )
+            try:
+                result: dict[str, Any] = ask(
+                    graph,
+                    query=case.question,
+                    dataset_path=str(case_data_path),
+                    caller_type="llm",
+                    pre_approved=False,
+                    key_columns=case.key_columns or None,
+                    dtype_expectations=case.expected_dtype_map or None,
+                )
+            except DailyRateLimitExceeded:
+                break
+            except LLMClientError as exc:
+                result = {
+                    "status": "api_error",
+                    "last_error_message": str(exc),
+                    "retry_count": 0,
+                    "latency_seconds": time.monotonic() - t0,
+                    "token_usage": {},
+                }
             wall_latency = time.monotonic() - t0
             result.setdefault("latency_seconds", wall_latency)
             if float(result.get("latency_seconds", 0.0)) < wall_latency:
