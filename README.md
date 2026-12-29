@@ -90,6 +90,12 @@ uv run nl2py ask --data data/orders.csv --query "Compute mean revenue by region"
 
 # Stdio MCP server (inspect_dataset, run_python_code, query_python_agent)
 uv run nl2py mcp
+
+# Zero-LLM MCP server mode (skips .env, hides query_python_agent, separate RO/RW roots)
+MCP_ALLOWED_DATA_ROOT=/path/to/ro \
+MCP_ALLOWED_OUTPUT_ROOT=/path/to/artifacts \
+SANDBOX_BACKEND=local \
+uv run python -m src.mcp_server --no-llm
 ```
 
 ## Benchmarks (`evals/`)
@@ -139,6 +145,10 @@ uv run python -m evals.dabench \
 - `DockerBackend` requires a running Docker daemon.
 - Static AST checks and restricted builtins are defense-in-depth, not isolation; containers enforce hard cgroup CPU/memory/PID/filesystem bounds.
 - InfiAgent-DABench numbers above were measured on the strict 6-library allowlist; the optional `ml` extra (`scikit-learn`, `statsmodels`) is not yet re-benchmarked on the 24 previously blocked tasks.
+
+## Orchestrator Integration
+
+Part of a three-repo suite alongside [`nl-to-sql-agent`](https://github.com/narendrapatel6321/nl-to-sql-agent) (read-only SQL) and [`data-analyst-agent`](https://github.com/narendrapatel6321/data-analyst-agent) (multi-step async LangGraph orchestrator). In `--no-llm` MCP mode, `run_python_code` supports multi-file `dataset_paths` (case-insensitive unique stems), persistent `output_dir` artifacts copied with `O_NOFOLLOW | O_EXCL` under a separate `MCP_ALLOWED_OUTPUT_ROOT`, and strict fail-closed `SANDBOX_BACKEND=local|docker` selection.
 
 ## Repository
 
