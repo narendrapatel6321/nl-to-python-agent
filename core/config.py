@@ -13,7 +13,7 @@ import urllib.request
 from collections.abc import Callable, Mapping, Sequence
 from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -51,7 +51,11 @@ class Settings(BaseSettings):
     llm_max_backoff_seconds: float = Field(default=30.0, ge=0)
     llm_timeout_seconds: float = Field(default=60.0, gt=0)
     trust_generated_code: bool = False
+    sandbox_backend: Literal["local", "docker"] = "local"
+    sandbox_docker_image: str = "nl-to-python-agent-sandbox:latest"
+    mcp_disable_llm: bool = False
     mcp_allowed_data_root: str | None = None
+    mcp_allowed_output_root: str | None = None
     mcp_workspace_dir: str | None = None
 
     @field_validator("llm_temperature", "llm_max_tokens", "fallback_model", mode="before")
@@ -60,6 +64,22 @@ class Settings(BaseSettings):
         if isinstance(value, str) and not value.strip():
             return None
         return value
+
+    @field_validator("sandbox_backend", mode="before")
+    @classmethod
+    def _validate_sandbox_backend(cls, value: Any) -> Any:
+        if not isinstance(value, str) or value not in {"local", "docker"}:
+            raise ValueError(
+                f"Invalid SANDBOX_BACKEND={value!r}; expected strictly 'local' or 'docker'."
+            )
+        return value
+
+    @field_validator("sandbox_docker_image", mode="before")
+    @classmethod
+    def _validate_sandbox_docker_image(cls, value: Any) -> Any:
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError("SANDBOX_DOCKER_IMAGE must be a non-empty image reference.")
+        return value.strip()
 
     def resolved_api_keys(self) -> list[str]:
         """Return deduplicated API keys from LLM_API_KEYS, LLM_API_KEY, and LLM_API_KEY_2."""
@@ -84,10 +104,17 @@ class Settings(BaseSettings):
         return [hashlib.sha256(k.encode("utf-8")).hexdigest()[:6] for k in self.resolved_api_keys()]
 
 
+def load_settings(load_env_file: bool = True) -> Settings:
+    """Load control-plane Settings, optionally skipping .env files (zero-LLM mode)."""
+    if load_env_file:
+        return Settings()
+    return Settings(_env_file=None)
+
+
 @lru_cache(maxsize=1)
 def get_settings() -> Settings:
     """Return cached control-plane Settings instance."""
-    return Settings()
+    return load_settings(load_env_file=True)
 
 
 class LLMClientError(RuntimeError):
