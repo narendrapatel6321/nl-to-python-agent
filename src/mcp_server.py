@@ -250,9 +250,11 @@ def _copy_file_exclusive_nofollow(src: Path, dst: Path, *, kind: str) -> dict[st
     hasher = hashlib.sha256()
     size_bytes = 0
     dst_fd: int | None = None
+    dst_created = False
     try:
         with os.fdopen(src_fd, "rb") as src_fh:
             dst_fd = os.open(dst, write_flags, 0o600)
+            dst_created = True
             with os.fdopen(dst_fd, "wb") as dst_fh:
                 dst_fd = None
                 while chunk := src_fh.read(_COPY_CHUNK_BYTES):
@@ -262,6 +264,11 @@ def _copy_file_exclusive_nofollow(src: Path, dst: Path, *, kind: str) -> dict[st
     except Exception:
         if dst_fd is not None:
             os.close(dst_fd)
+        if dst_created:
+            try:
+                dst.unlink(missing_ok=True)
+            except OSError:
+                pass
         raise
 
     return {
@@ -284,19 +291,20 @@ def _persist_artifacts(
             raise ValueError(f"output_dir '{safe_out_dir}' is no longer empty")
 
     persisted: list[dict[str, Any]] = []
-    out_stage_root = Path(raw.out_path).parent if raw.out_path else (job_dir / "out")
-    out_stage_resolved = out_stage_root.resolve()
+    raw_stage_root = job_dir / "out"
+    out_stage_resolved = raw_stage_root.resolve()
 
     for src_art in raw.artifacts or ():
         sp = Path(src_art)
         if not os.path.lexists(sp):
             continue
-        if os.path.islink(sp):
-            raise ValueError(f"Refusing to persist symlink artifact: {sp}")
-        try:
-            rel = sp.resolve().relative_to(out_stage_resolved)
-        except ValueError:
-            rel = Path(sp.name)
+        _assert_no_symlinks_under_root(
+            str(sp),
+            out_stage_resolved,
+            raw_root=raw_stage_root,
+            label="artifact",
+        )
+        rel = sp.resolve().relative_to(out_stage_resolved)
         if ".." in rel.parts:
             raise ValueError(f"Refusing unsafe artifact path: {rel}")
         dst = safe_out_dir / rel
@@ -305,8 +313,15 @@ def _persist_artifacts(
         persisted.append(_copy_file_exclusive_nofollow(sp, dst, kind=_artifact_kind(sp)))
 
     if raw.out_path and os.path.lexists(raw.out_path) and raw.parquet_footer_valid:
+        out_p = Path(raw.out_path)
+        _assert_no_symlinks_under_root(
+            str(out_p),
+            out_stage_resolved,
+            raw_root=raw_stage_root,
+            label="result_df.parquet",
+        )
         dst_pq = safe_out_dir / "result_df.parquet"
-        persisted.append(_copy_file_exclusive_nofollow(Path(raw.out_path), dst_pq, kind="parquet"))
+        persisted.append(_copy_file_exclusive_nofollow(out_p, dst_pq, kind="parquet"))
 
     return persisted
 
@@ -336,7 +351,13 @@ def create_mcp_server(
         ),
     )
 
-    runtime: dict[str, Any] = {"deps": deps, "graph": None, "settings": settings}
+    runtime: dict[str, Any] = {
+        "deps": deps,
+        "graph": None,
+        "settings": settings,
+        "backend": None,
+        "backend_key": None,
+    }
     raw_data_root, data_root = _resolve_allowed_data_root(allowed_data_root, settings)
     output_root_pair = _resolve_allowed_output_root(allowed_output_root, settings)
 
@@ -395,10 +416,10 @@ def create_mcp_server(
         """Run AST-guarded Python/Pandas code directly against confined dataset(s) (zero LLM)."""
         with contextlib.redirect_stdout(sys.stderr):
             raw_paths: list[str] = []
-            if dataset_path is not None:
+            if dataset_path is not None and dataset_path.strip():
                 raw_paths.append(dataset_path)
             if dataset_paths:
-                raw_paths.extend(dataset_paths)
+                raw_paths.extend(p for p in dataset_paths if p and p.strip())
             if not raw_paths:
                 return make_envelope(
                     "error",
@@ -457,7 +478,12 @@ def create_mcp_server(
                     active_settings = load_settings(load_env_file=not effective_disable_llm)
                     if effective_disable_llm:
                         active_settings = _blank_secrets(active_settings)
-                    backend = _build_backend(active_settings)
+                    cache_key = (active_settings.sandbox_backend, active_settings.sandbox_docker_image)
+                    with _INIT_LOCK:
+                        if runtime["backend"] is None or runtime["backend_key"] != cache_key:
+                            runtime["backend"] = _build_backend(active_settings)
+                            runtime["backend_key"] = cache_key
+                        backend = runtime["backend"]
                 except (ValidationError, ValueError) as exc:
                     return make_envelope(
                         "error",

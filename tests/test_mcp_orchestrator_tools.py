@@ -416,12 +416,13 @@ def test_docker_image_digest_accepted(tmp_path: Path, monkeypatch: pytest.Monkey
         allowed_output_root=output_root,
         disable_llm=True,
     )
-    with patch("backends.docker_backend.DockerBackend.docker_available", return_value=False):
+    with patch("backends.docker_backend.DockerBackend.docker_available", return_value=False) as mock_avail:
         is_err, payload = _call_tool_payload(
             server,
             "run_python_code",
             {"code": "result = 1\n", "dataset_path": str(csv_p)},
         )
+    assert mock_avail.called
     assert not is_err
     assert payload["status"] == "failed"
     assert payload["error_type"] == "POLICY_DENIED"
